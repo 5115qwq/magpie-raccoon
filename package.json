@@ -1,13 +1,14 @@
 {
   "name": "magpie-raccoon",
-  "version": "0.1.2",
-  "description": "商汤小浣熊（Raccoon）Magpie 插件：支持浏览器登录、桌面客户端登录态复用、手动回调与令牌续期，动态模型目录与思考档位，OpenAI 兼容流式聊天、积分账单自动回填、额度与套餐展示、积分历史与趋势图、每日积分自动/手动验证码领取、桌面与移动端首次登录赠送结算、WAF 双域容错，并提供请求节流、账号熔断、非流式瞬态重试、网络重试、超时保护、SSE 空闲与总时长看门狗、业务信封归一和无损请求体去重。",
+  "version": "0.1.3",
+  "description": "商汤小浣熊（Raccoon）Magpie 插件：支持浏览器登录、桌面客户端登录态复用、令牌续期、动态模型与思考档位、OpenAI 兼容流式聊天、积分账单回填、额度套餐与趋势图、每日积分自动与手动领取（含验证码二次挑战处理）、双端首登奖励、按账号独立 Cliproxy 出口、WAF 双域容错，并提供请求节流、账号熔断、瞬态与网络重试、超时保护、SSE 空闲与总时长看门狗、业务信封归一和请求体无损去重。",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
     ".": "./opencode2.mjs"
   },
   "files": [
+    "account-proxy.mjs",
     "index.mjs",
     "claim-worker.mjs",
     "host-failover.mjs",
@@ -39,7 +40,8 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "playwright-core": "1.66.0"
+    "playwright-core": "1.66.0",
+    "proxy-agent": "8.0.3"
   },
   "magpie": {
     "name": "商汤小浣熊",
