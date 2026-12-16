@@ -51,7 +51,23 @@ export function fakeCaptchaSdk({
       return
     }
     if (${JSON.stringify(neverReady)}) return
-    config.getInstance({ destroyCaptcha() {} })
+    const instance = {
+      destroyCaptcha() {
+        config.getInstance(undefined)
+        if (button) button.onclick = null
+      },
+      async hide() {},
+      async reInitCaptcha() {
+        if (${JSON.stringify(["slider-hidden-retry", "slider-hidden-manual-reinit"].includes(mode))}) {
+          if (window.__raccoonCaptchaState) window.__raccoonCaptchaState.retryPending = false
+          document.querySelector("#aliyunCaptcha-sliding-slider").style.display = "none"
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          config.onClose("verifyFailed")
+        }
+        config.getInstance(instance)
+      },
+    }
+    config.getInstance(instance)
     const button = document.querySelector(config.button)
     const submit = async () => {
       if (${JSON.stringify(abort)}) {
@@ -63,8 +79,14 @@ export function fakeCaptchaSdk({
         return
       }
       const result = await config.captchaVerifyCallback("fixture-proof")
+      if (!result.captchaResult && ${JSON.stringify(["slider-hidden-retry", "slider-hidden-manual-reinit"].includes(mode))}) {
+        document.querySelector("#aliyunCaptcha-sliding-text-box")?.classList.add("fail")
+      }
       const silentRejection = !result.captchaResult && ${JSON.stringify(["rejected-slider", "slider-retry"])}.includes(${JSON.stringify(mode)})
       if (!silentRejection) config.onBizResultCallback(result.bizResult)
+      if (${JSON.stringify(mode === "slider-hidden-retry")} && !result.captchaResult && !window.__raccoonCaptchaState?.retryPending) {
+        setTimeout(() => instance.reInitCaptcha(), 0)
+      }
       if (${JSON.stringify(mode === "slider-retry")} && !result.captchaResult) setTimeout(() => armSlider(true), 100)
       return result
     }
@@ -80,9 +102,14 @@ export function fakeCaptchaSdk({
       const slider = document.querySelector("#aliyunCaptcha-sliding-slider")
       const current = slider.cloneNode(true)
       slider.replaceWith(current)
-      current.addEventListener("mousedown", () => {
+      current.addEventListener("mousedown", (event) => {
+        event.preventDefault()
+        window.getSelection()?.removeAllRanges()
         if (scheduledSubmit) setTimeout(submitChallenge, 100)
-        else document.addEventListener("mouseup", submitChallenge, { once: true })
+        else document.addEventListener("mouseup", () => {
+          window.getSelection()?.removeAllRanges()
+          submitChallenge()
+        }, { once: true })
       }, { once: true })
     }
     const showSlider = () => {
@@ -94,6 +121,8 @@ export function fakeCaptchaSdk({
             <button id="aliyunCaptcha-sliding-refresh" style="display:none"></button>
           </div>\`)
       }
+      document.querySelector("#aliyunCaptcha-sliding-slider").style.display = "block"
+      document.querySelector("#aliyunCaptcha-sliding-text-box").classList.remove("fail")
       document.querySelector("#aliyunCaptcha-sliding-refresh").onclick = (event) => {
         event.currentTarget.style.display = "none"
         armSlider(true)
@@ -112,7 +141,7 @@ export function fakeCaptchaSdk({
         config.onClose("userDismiss")
         return
       }
-      if (${JSON.stringify(["slider", "slider-retry", "slider-client-retry"].includes(mode))}) {
+      if (${JSON.stringify(["slider", "slider-retry", "slider-client-retry", "slider-hidden-retry", "slider-hidden-manual-reinit"].includes(mode))}) {
         showSlider()
         return
       }
