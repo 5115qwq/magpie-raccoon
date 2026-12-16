@@ -1,27 +1,9 @@
 import { expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, defaultBrowserChannel, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
-
-test("defaultBrowserChannel uses installed Chrome instead of assuming Edge", () => {
-  const dir = mkdtempSync(join(tmpdir(), "raccoon-channel-"))
-  try {
-    const chrome = join(dir, "Google", "Chrome", "Application", "chrome.exe")
-    mkdirSync(join(dir, "Google", "Chrome", "Application"), { recursive: true })
-    writeFileSync(chrome, "")
-    expect(defaultBrowserChannel("win32", { PROGRAMFILES: dir })).toBe("chrome")
-    expect(defaultBrowserChannel("win32", { RACCOON_BROWSER_CHANNEL: "custom" })).toBe("custom")
-    expect(defaultBrowserChannel("win32", {
-      PROGRAMFILES: join(dir, "missing"),
-      "PROGRAMFILES(X86)": join(dir, "missing-x86"),
-      LOCALAPPDATA: join(dir, "missing-local"),
-    })).toBe("msedge")
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
+import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
 
 test("the headless claim browser keeps the installed browser's normal user agent", () => {
   expect(claimUserAgent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
@@ -184,6 +166,7 @@ test("waits at least two seconds after CAPTCHA initialization before clicking", 
     dispose() { calls.push("dispose") },
   }
   const page = {
+    async evaluate() {},
     locator(selector) {
       return { async click() { calls.push(`click:${selector}`) } }
     },
@@ -218,7 +201,9 @@ test("manual CAPTCHA waits for the user without dragging the slider", async () =
     dispose() { calls.push("dispose") },
   }
   const page = {
-    async evaluate() { calls.push("manualInstructions") },
+    async evaluate(callback) {
+      if (String(callback).includes("manual-claim-notice")) calls.push("manualInstructions")
+    },
     locator(selector) {
       return { async click() { calls.push(`click:${selector}`) } }
     },
@@ -322,6 +307,9 @@ test("a silent CAPTCHA rejection waits for SDK reinitialization before keeping i
     dispose() {},
   }
   const page = {
+    async evaluate() {},
+    async waitForFunction() {},
+    async waitForTimeout() {},
     locator(selector) {
       if (selector === "#raccoon-protocol-captcha-button") return { async click() {} }
       return { selector }
@@ -356,6 +344,7 @@ test("a delayed secondary slider continues in the same CAPTCHA session", async (
     dispose() { calls.push("dispose") },
   }
   const page = {
+    async waitForTimeout() {},
     locator(selector) {
       if (selector === "#raccoon-protocol-captcha-button") return { async click() {} }
       return { selector }
@@ -389,6 +378,7 @@ test("secondary silent rejections stop at the bounded retry limit", async () => 
     dispose() {},
   }
   const page = {
+    async waitForTimeout() {},
     locator(selector) {
       if (selector === "#raccoon-protocol-captcha-button") return { async click() {} }
       return { selector }
@@ -442,6 +432,7 @@ test("outer failure diagnostics retain the slider attempts", async () => {
       captchaAttempts: [{ attempt: 1, status: 200, code: 1000201 }],
     })
     const page = {
+      evaluate: async () => null,
       screenshot: async () => {},
       locator: () => ({ innerText: async () => "synthetic page" }),
       content: async () => "<html>synthetic</html>",
