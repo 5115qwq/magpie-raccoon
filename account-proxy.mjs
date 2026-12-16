@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto"
 import http from "node:http"
 import https from "node:https"
+import net from "node:net"
 import { Readable } from "node:stream"
 
 const MODES = new Set(["off", "http", "socks5"])
@@ -114,6 +115,166 @@ export function publicProxyInfo(proxy) {
 export function playwrightProxy(proxy) {
   if (!proxy) return undefined
   return { server: proxy.server, username: proxy.username, password: proxy.password }
+}
+
+function browserProxyError(error, proxy) {
+  const wrapped = safeProxyError(error, proxy)
+  wrapped.message = `签到浏览器代理失败：${wrapped.message}`
+  return wrapped
+}
+
+export async function startBrowserProxyRelay(proxyValue) {
+  const proxy = parsedProxy(proxyValue)
+  if (!proxy) return null
+  if (proxy.mode !== "socks5") throw new Error("本地签到中继仅用于 SOCKS5 代理")
+  let SocksClient
+  try {
+    ;({ SocksClient } = await import("socks"))
+  } catch {
+    const error = new Error("签到浏览器缺少 SOCKS5 中继依赖，已停止请求，未回退到直连")
+    error.code = "BROWSER_PROXY_RELAY_UNAVAILABLE"
+    throw error
+  }
+  const upstream = new URL(proxy.server)
+  const sockets = new Set()
+  const tunnels = new Set()
+  let closing = false
+  let closeResolve
+  const closed = new Promise((resolve) => { closeResolve = resolve })
+  const track = (socket) => {
+    sockets.add(socket)
+    socket.once("close", () => sockets.delete(socket))
+    socket.on("error", () => {})
+    return socket
+  }
+  const connect = async (host, port) => {
+    if (closing) throw new Error("签到浏览器代理中继已关闭")
+    const operation = SocksClient.createConnection({
+      proxy: {
+        host: upstream.hostname.replace(/^\[|\]$/g, ""),
+        port: Number(upstream.port || 1080),
+        type: 5,
+        userId: proxy.username,
+        password: proxy.password,
+      },
+      command: "connect",
+      destination: { host, port },
+      timeout: 30_000,
+    }).then(({ socket }) => track(socket))
+    tunnels.add(operation)
+    try {
+      return await operation
+    } finally {
+      tunnels.delete(operation)
+    }
+  }
+  const pair = (client, remote) => {
+    client.on("error", () => remote.destroy())
+    remote.on("error", () => client.destroy())
+    client.pipe(remote).pipe(client)
+  }
+  const proxyConnection = (client, first, connectRequest = false) => {
+    void (async () => {
+      let remote
+      try {
+        const separator = first.indexOf("\r\n")
+        const line = separator >= 0 ? first.subarray(0, separator).toString("latin1") : ""
+        const match = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (https?:\/\/[^\s]+) HTTP\/1\.[01]$/.exec(line)
+        if (!match && !connectRequest) {
+          client.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+          return
+        }
+        const target = new URL(connectRequest ? "http://relay.invalid" : match[1])
+        if (!target.hostname || target.username || target.password) throw new Error("invalid proxy target")
+        let host = target.hostname
+        let port = Number(target.port || (target.protocol === "https:" ? 443 : 80))
+        if (connectRequest) {
+          const destination = /^\[([^\]]+)]:(\d+)$|^([^:]+):(\d+)$/.exec(line.split(" ")[1] || "")
+          host = destination?.[1] || destination?.[3]
+          port = Number(destination?.[2] || destination?.[4])
+          if (!host || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid tunnel target")
+        }
+        remote = await connect(host, port)
+        if (closing) {
+          remote.destroy()
+          client.destroy()
+          return
+        }
+        if (connectRequest) client.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+        else {
+          const firstLineEnd = first.indexOf("\r\n")
+          const method = line.slice(0, line.indexOf(" "))
+          const version = line.slice(line.lastIndexOf(" ") + 1)
+          remote.write(Buffer.concat([
+            Buffer.from(`${method} ${target.pathname}${target.search} ${version}`, "latin1"),
+            first.subarray(firstLineEnd),
+          ]))
+        }
+        pair(client, remote)
+      } catch {
+        if (remote) remote.destroy()
+        if (!client.destroyed) client.end(`HTTP/1.1 ${connectRequest ? 502 : 400} ${connectRequest ? "Bad Gateway" : "Bad Request"}\r\nConnection: close\r\n\r\n`)
+      }
+    })()
+  }
+  const server = net.createServer((client) => {
+    track(client)
+    const firstChunks = []
+    let firstLength = 0
+    let connectRequest = false
+    const onReadable = () => {
+      let chunk
+      while ((chunk = client.read()) !== null) {
+        firstChunks.push(chunk)
+        firstLength += chunk.length
+      }
+      const first = Buffer.concat(firstChunks, firstLength)
+      const line = first.subarray(0, first.indexOf("\r\n")).toString("latin1")
+      if (firstLength > 64 * 1024) {
+        client.destroy()
+        return
+      }
+      if (firstLength === 0) return
+      if (!first.includes("\r\n")) return
+      connectRequest = /^CONNECT [^\s]+ HTTP\/1\.[01]$/.test(line)
+      if (!connectRequest && !first.includes("\r\n\r\n")) return
+      client.off("readable", onReadable)
+      client.pause()
+      proxyConnection(client, first, connectRequest)
+    }
+    client.on("readable", onReadable)
+    client.once("close", () => client.off("readable", onReadable))
+  })
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (error) => reject(browserProxyError(error, proxy))
+      server.once("error", onError)
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", onError)
+        resolve()
+      })
+    })
+  } catch (error) {
+    for (const socket of sockets) socket.destroy()
+    throw error
+  }
+  server.on("error", () => {})
+  const address = server.address()
+  return {
+    server: `http://127.0.0.1:${address.port}`,
+    async close() {
+      if (closing) return closed
+      closing = true
+      const serverClosed = new Promise((resolve) => server.close(resolve))
+      for (const socket of sockets) socket.destroy()
+      server.closeAllConnections?.()
+      await Promise.allSettled([...tunnels])
+      for (const socket of sockets) socket.destroy()
+      await serverClosed
+      closeResolve()
+      return closed
+    },
+  }
 }
 
 function parsedProxy(proxy) {
