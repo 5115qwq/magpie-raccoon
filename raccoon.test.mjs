@@ -1388,6 +1388,97 @@ test("a relative URL input bypasses the optional rewrite safely and reaches fetc
   }
 })
 
+test("Cliproxy keeps concurrent chat accounts on distinct sticky sessions", async () => {
+  const options = {
+    proxy: {
+      mode: "http",
+      host: "proxy.example",
+      port: 3010,
+      username: "fixture_user",
+      password: "fixture-password",
+      region: "Rand",
+      stickyMinutes: 120,
+      sessionSeed: "0123456789abcdef0123456789abcdef",
+    },
+  }
+  const calls = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input?.url ?? input)
+    calls.push({ url, init })
+    if (url.endsWith("/model_catalog")) return Response.json({ code: 0, data: { categories: [] } })
+    return Response.json({ choices: [{ message: { content: "ok" } }] })
+  }
+  try {
+    const hooks = await RaccoonAuthPlugin({ client: {} }, options)
+    const proxies = []
+    for (const uid of ["7615755", "7615756"]) {
+      const auth = { type: "oauth", uid, accountId: "shared-name", access: fakeJwt({ iss: "74350b", exp: Math.floor(Date.now() / 1000) + 3600 }), expires: Date.now() + 3600_000 }
+      const loader = await hooks.auth.loader(async () => auth)
+      const response = await loader.fetch(`${loader.baseURL}/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "sn-kimi-k3-1-pro", messages: [{ role: "user", content: "hi" }] }),
+      })
+      expect(response.status).toBe(200)
+      const chat = calls.findLast((call) => call.url.endsWith("/chat/completions"))
+      const expected = _internal.accountProxy(auth, options)
+      expect(chat.init.proxy).toBe(expected.url)
+      proxies.push(chat.init.proxy)
+    }
+    expect(proxies[0]).not.toBe(proxies[1])
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("check-in API reads and its browser worker receive the same account proxy", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  const options = {
+    proxy: {
+      mode: "http",
+      host: "proxy.example",
+      port: 3010,
+      username: "fixture_user",
+      password: "fixture-password",
+      region: "US_SG",
+      stickyMinutes: 120,
+      sessionSeed: "0123456789abcdef0123456789abcdef",
+    },
+  }
+  const token = fakeJwt({ iss: "74350b", exp: Math.floor(Date.now() / 1000) + 3600 })
+  const auth = { type: "oauth", accountId: "proxy-checkin", access: token, refresh: "", expires: Date.now() + 3600_000 }
+  const expected = _internal.accountProxy(auth, options)
+  const apiProxies = []
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input?.url ?? input))
+    apiProxies.push(init.proxy)
+    if (url.pathname === "/api/web/office/v3/setting_info") {
+      return Response.json({ code: 0, data: { daily_point_claim: { enabled: true, status: "claimable" } } })
+    }
+    if (url.pathname === "/api/web/points/v2/bills") return Response.json({ code: 0, data: { items: [] } })
+    if (url.pathname.endsWith("/login/points/grant")) return Response.json({ code: 0, data: { granted: false } })
+    return Response.json({ code: 404, message: url.pathname }, { status: 404 })
+  }
+  let workerOptions
+  try {
+    const hooks = await RaccoonAuthPlugin({
+      client: {},
+      claimRunner: async (received) => {
+        workerOptions = received
+        return { outcome: "claimed", grantedPoints: 300 }
+      },
+    }, options)
+    expect(await hooks.auth.checkin(async () => auth)).toMatchObject({ outcome: "claimed", credit: 300 })
+    expect(workerOptions.proxy.url).toBe(expected.url)
+    expect(workerOptions.proxy.sid).toBe(expected.sid)
+    expect(apiProxies.length).toBeGreaterThan(0)
+    expect(apiProxies.every((value) => value === expected.url)).toBe(true)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
 test("loader refreshes on 401, strips x-api-key, rewrites split SSE stream, and passes 402 through", async () => {
   const tok1 = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
   const tok2 = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 7200 })
