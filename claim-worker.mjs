@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { playwrightProxy, proxyFetch } from "./account-proxy.mjs"
+import { playwrightProxy, proxyFetch, startBrowserProxyRelay } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
@@ -244,6 +244,18 @@ export async function debugFailure(page, error, attempts = []) {
   writeFileSync(join(debugDir, "captcha-failure.json"), JSON.stringify({
     error: { code: error.code, status: error.status, message: error.message },
     attempts: retainedAttempts,
+    captcha: await page.evaluate(() => {
+      const state = window.__raccoonCaptchaState || {}
+      return {
+        ready: state.ready === true,
+        retryPending: state.retryPending === true,
+        ignoreVerifyFailedClose: state.ignoreVerifyFailedClose === true,
+        closeReason: state.closeReason || "",
+        businessResult: state.businessResult,
+        instanceGeneration: state.instanceGeneration || 0,
+        sliderVisible: !!document.querySelector("#aliyunCaptcha-sliding-slider")?.getClientRects().length,
+      }
+    }).catch(() => null),
   }, null, 2))
 }
 
@@ -252,9 +264,13 @@ async function dragSlider(page, events) {
   const track = page.locator("#aliyunCaptcha-sliding-text-box")
   const refresh = page.locator("#aliyunCaptcha-sliding-refresh")
   const attempts = []
+  let lastRejection
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      await slider.waitFor({ state: "visible", timeout: 15_000 })
+      await slider.waitFor({ state: "visible", timeout: 15_000 }).catch((error) => {
+        if (lastRejection) throw lastRejection
+        throw error
+      })
       await page.waitForTimeout(350 + Math.floor(Math.random() * 250))
       const sliderBox = await slider.boundingBox()
       const trackBox = await track.boundingBox()
@@ -267,6 +283,7 @@ async function dragSlider(page, events) {
       try {
         await page.mouse.move(startX, startY)
         await page.waitForTimeout(180 + Math.floor(Math.random() * 180))
+        await page.evaluate(() => { window.__raccoonCaptchaState.sliderPending = true })
         await events.beginAttempt()
         const pending = events.next({ timeout: 20_000, clientRejected: refresh })
         await page.mouse.down()
@@ -301,7 +318,10 @@ async function dragSlider(page, events) {
       if (outcome.kind !== "response") continue
       attempts.push({ attempt, status: outcome.status, code: Number(outcome.payload?.code) || undefined })
       if (Number(outcome.payload?.code) === 1000201 && attempt < 3) {
+        lastRejection = publicError(outcome.payload, `HTTP ${outcome.status}`, outcome.status)
+        await page.waitForFunction(() => window.__raccoonCaptchaState?.ready && !window.__raccoonCaptchaState?.retryPending, null, { timeout: 15_000 })
         await page.waitForTimeout(650)
+        await page.locator("#raccoon-protocol-captcha-button").click()
         continue
       }
       const result = resultFromClaim(outcome.payload, outcome.status)
@@ -424,11 +444,15 @@ async function initializeCaptcha(page, access, claimToken) {
   await page.waitForFunction(() => typeof window.initAliyunCaptcha === "function", null, { timeout: 30_000 })
   await page.evaluate(async ({ token, preparedToken, sceneId }) => {
     try { window.__raccoonCaptchaInstance?.destroyCaptcha?.() } catch {}
+    const previousState = window.__raccoonCaptchaState
+    if (previousState?.retryTimer) clearTimeout(previousState.retryTimer)
+    if (previousState) previousState.retryPending = false
     document.querySelectorAll("#aliyunCaptcha-window-popup, #aliyunCaptcha-mask").forEach((element) => element.remove())
     document.getElementById("raccoon-protocol-captcha")?.remove()
     window.__raccoonCaptchaState = {
       ready: false, errorSeq: 0, error: "", closeSeq: 0, closeReason: "",
       requestError: "", businessSeq: 0, businessResult: undefined,
+      retryPending: false, ignoreVerifyFailedClose: false, instanceGeneration: 0, sliderPending: false,
     }
     const state = window.__raccoonCaptchaState
     const element = document.createElement("div")
@@ -451,6 +475,13 @@ async function initializeCaptcha(page, access, claimToken) {
       getInstance(value) {
         window.__raccoonCaptchaInstance = value
         state.ready = !!value
+        if (value) state.instanceGeneration += 1
+        if (value && state.retryPending) {
+          state.retryPending = false
+          if (state.retryTimer) clearTimeout(state.retryTimer)
+          state.retryTimer = 0
+          state.ignoreVerifyFailedClose = true
+        }
       },
       async captchaVerifyCallback(param) {
         try {
@@ -467,6 +498,17 @@ async function initializeCaptcha(page, access, claimToken) {
           })
           const payload = await response.json().catch(() => ({}))
           const code = Number(payload?.code)
+          if (code === 1000201 && state.sliderPending) {
+            state.sliderPending = false
+            state.retryPending = true
+            if (state.retryTimer) clearTimeout(state.retryTimer)
+            state.retryTimer = setTimeout(async () => {
+              state.retryTimer = 0
+              if (state.retryPending) {
+                try { await window.__raccoonCaptchaInstance?.reInitCaptcha?.() } catch {}
+              }
+            }, 500)
+          }
           return {
             captchaResult: code === 0 || code === 1000206,
             bizResult: code === 0,
@@ -485,6 +527,10 @@ async function initializeCaptcha(page, access, claimToken) {
         state.error = String(value?.message || value || "Captcha SDK error").slice(0, 200)
       },
       onClose(value) {
+        if (value === "verifyFailed" && (state.retryPending || state.ignoreVerifyFailedClose)) {
+          state.ignoreVerifyFailedClose = false
+          return
+        }
         state.closeSeq += 1
         state.closeReason = String(value || "userDismiss").slice(0, 80)
       },
@@ -585,9 +631,17 @@ export async function runPreparedClaim(page, access, prepared, {
     if (first.kind === "response") {
       const code = Number(first.payload?.code)
       reportDiagnostic(onDiagnostic, "claim-response", { manual, attempt, status: first.status, code })
-      if (Number(first.payload?.code) === 0 || Number(first.payload?.code) === 1000204) {
+      if (code === 0 || code === 1000204) {
         const result = resultFromClaim(first.payload, first.status)
         await events.settleBusinessCallback()
+        await page.evaluate(() => {
+          const state = window.__raccoonCaptchaState
+          if (state?.retryTimer) clearTimeout(state.retryTimer)
+          if (state) {
+            state.retryTimer = 0
+            state.retryPending = false
+          }
+        })
         return result
       }
       if (manual && !EXPIRED_CLAIM_CODES.has(code)) {
@@ -774,7 +828,20 @@ async function claimDailyPointsOnce({
   }
 
   const { chromium } = await importPlaywright(playwrightModule)
-  const browser = await chromium.launch(claimBrowserLaunchOptions({ channel, executablePath, headless, manual, proxy }))
+  const relay = proxy?.mode === "socks5" ? await startBrowserProxyRelay(proxy) : null
+  let browser
+  try {
+    browser = await chromium.launch(claimBrowserLaunchOptions({
+      channel,
+      executablePath,
+      headless,
+      manual,
+      proxy: relay ? { server: relay.server } : proxy,
+    }))
+  } catch (error) {
+    await relay?.close()
+    throw error
+  }
   let browserPageReady = false
   try {
     const probe = await browser.newPage()
@@ -819,6 +886,7 @@ async function claimDailyPointsOnce({
         try {
           return await runPreparedClaim(page, token, prepared, { manual, manualTimeoutMs, onDiagnostic })
         } catch (error) {
+          reportDiagnostic(onDiagnostic, "claim-stage-error", { manual, attempt, code: error?.code, error })
           await debugFailure(page, error, [])
           if (attempt === 0 && EXPIRED_CLAIM_CODES.has(Number(error.code))) {
             prepared = await prepareClaim(page, token)
@@ -839,7 +907,11 @@ async function claimDailyPointsOnce({
     }
     throw error
   } finally {
-    await browser.close()
+    try {
+      await browser.close()
+    } finally {
+      await relay?.close()
+    }
   }
 }
 
