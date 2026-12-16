@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { additionalTermsDocument, claimUserAgent, ClaimAttemptQueue, debugFailure, defaultBrowserChannel, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
+import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, defaultBrowserChannel, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
 
 test("defaultBrowserChannel uses installed Chrome instead of assuming Edge", () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-channel-"))
@@ -28,6 +28,25 @@ test("the headless claim browser keeps the installed browser's normal user agent
     .toBe("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0")
   expect(claimUserAgent("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36"))
     .toBe("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36")
+})
+
+test("the claim browser receives the account proxy without embedding credentials in its server", () => {
+  const options = claimBrowserLaunchOptions({
+    headless: true,
+    proxy: {
+      server: "http://127.0.0.1:3010",
+      username: "fixture-cliproxy-user",
+      password: "fixture-cliproxy-password",
+    },
+  })
+  expect(options.proxy).toEqual({
+    server: "http://127.0.0.1:3010",
+    username: "fixture-cliproxy-user",
+    password: "fixture-cliproxy-password",
+  })
+  expect(options.proxy.server).not.toContain("{{SECRET_37k6knib}}")
+  expect(options.proxy.server).not.toContain("fixture-password")
+  expect(claimBrowserLaunchOptions({ headless: true }).proxy).toBeUndefined()
 })
 
 function queuePage() {
@@ -87,6 +106,38 @@ test("an out-of-band daily-claim request cannot satisfy the active attempt", asy
   expect(queue.requests.has(unrelated)).toBe(false)
   expect(queue.responses).toHaveLength(0)
   queue.dispose()
+})
+
+test("only the secondary challenge wait tolerates the expected rejection callback", async () => {
+  const createPage = () => {
+    const page = new EventEmitter()
+    page.state = { ready: true, errorSeq: 0, closeSeq: 0, businessSeq: 0 }
+    page.evaluate = async () => page.state
+    page.waitForTimeout = async () => {}
+    return page
+  }
+  const page = createPage()
+  const queue = new ClaimAttemptQueue(page)
+  await queue.beginAttempt()
+  page.state = { ...page.state, businessSeq: 1, businessResult: false }
+  let visibilityChecks = 0
+  const slider = { async isVisible() { visibilityChecks += 1; return visibilityChecks >= 2 } }
+  expect(await queue.next({ slider, expectedBusinessRejection: true })).toEqual({ kind: "slider" })
+  expect(visibilityChecks).toBe(2)
+  queue.dispose()
+
+  const strictPage = createPage()
+  const strictQueue = new ClaimAttemptQueue(strictPage)
+  await strictQueue.beginAttempt()
+  strictPage.state = { ...strictPage.state, businessSeq: 1, businessResult: false }
+  try {
+    await strictQueue.next({ slider: { async isVisible() { return false } } })
+    throw new Error("expected rejection")
+  } catch (error) {
+    expect(error.code).toBe("CAPTCHA_CLIENT_REJECTED")
+  } finally {
+    strictQueue.dispose()
+  }
 })
 
 test("maps the verified claim response to a claimed result", () => {
@@ -259,18 +310,21 @@ test("manual business failure prepares a fresh token only for the vendor refresh
   }
 })
 
-test("a silent CAPTCHA rejection keeps its vendor code instead of waiting for a missing slider", async () => {
+test("a silent CAPTCHA rejection waits for SDK reinitialization before keeping its vendor code", async () => {
+  const calls = []
   const events = {
     async beginAttempt() {},
-    async next() {
-      return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } }
+    async next(options) {
+      calls.push(options)
+      if (calls.length === 1) return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } }
+      throw Object.assign(new Error("no secondary challenge"), { code: "CAPTCHA_NO_RESPONSE" })
     },
     dispose() {},
   }
   const page = {
     locator(selector) {
-      if (selector === "#aliyunCaptcha-sliding-slider") return { async isVisible() { return false } }
-      return { async click() {} }
+      if (selector === "#raccoon-protocol-captcha-button") return { async click() {} }
+      return { selector }
     },
   }
   try {
@@ -283,6 +337,75 @@ test("a silent CAPTCHA rejection keeps its vendor code instead of waiting for a 
   } catch (error) {
     expect(error.code).toBe(1000201)
     expect(shouldOfferManualClaim(error)).toBe(true)
+    expect(calls).toHaveLength(2)
+    expect(calls[1].timeout).toBeGreaterThan(0)
+    expect(calls[1].timeout).toBeLessThanOrEqual(20_000)
+    expect(calls[1].slider.selector).toBe("#aliyunCaptcha-sliding-slider")
+  }
+})
+
+test("a delayed secondary slider continues in the same CAPTCHA session", async () => {
+  const calls = []
+  const events = {
+    async beginAttempt() {},
+    async next(options) {
+      calls.push(options)
+      if (calls.length === 1) return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } }
+      return { kind: "slider" }
+    },
+    dispose() { calls.push("dispose") },
+  }
+  const page = {
+    locator(selector) {
+      if (selector === "#raccoon-protocol-captcha-button") return { async click() {} }
+      return { selector }
+    },
+  }
+  const result = await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+    async initialize() {},
+    async wait() {},
+    createAttemptQueue: () => events,
+    async slide(receivedPage, receivedEvents) {
+      calls.push("slide")
+      expect(receivedPage).toBe(page)
+      expect(receivedEvents).toBe(events)
+      return { outcome: "claimed" }
+    },
+  })
+  expect(result.outcome).toBe("claimed")
+  expect(calls.at(-1)).toBe("dispose")
+  expect(calls.at(-2)).toBe("slide")
+})
+
+test("secondary silent rejections stop at the bounded retry limit", async () => {
+  let calls = 0
+  let slid = false
+  const events = {
+    async beginAttempt() {},
+    async next() {
+      calls += 1
+      return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } }
+    },
+    dispose() {},
+  }
+  const page = {
+    locator(selector) {
+      if (selector === "#raccoon-protocol-captcha-button") return { async click() {} }
+      return { selector }
+    },
+  }
+  try {
+    await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+      async initialize() {},
+      async wait() {},
+      createAttemptQueue: () => events,
+      async slide() { slid = true },
+    })
+    throw new Error("expected rejection")
+  } catch (error) {
+    expect(error.code).toBe(1000201)
+    expect(calls).toBe(3)
+    expect(slid).toBe(false)
   }
 })
 
