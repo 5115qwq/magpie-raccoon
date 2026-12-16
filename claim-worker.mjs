@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { playwrightProxy, proxyFetch } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
@@ -41,15 +42,19 @@ async function responseJson(response) {
   }
 }
 
-async function settingInfo(access, origin) {
-  const response = await fetchWithHostFailover(`${origin}/api/web/office/v3/setting_info`, {
+async function settingInfo(access, origin, proxy = null) {
+  const input = `${origin}/api/web/office/v3/setting_info`
+  const init = {
     headers: {
       Accept: "application/json",
       Authorization: `Bearer ${access}`,
       "X-Raccoon-Language": "zh",
     },
     signal: AbortSignal.timeout(20_000),
-  })
+  }
+  const response = proxy
+    ? await fetchWithHostFailover(input, init, (url, options) => proxyFetch(url, options, proxy, globalThis.fetch))
+    : await fetchWithHostFailover(input, init)
   const payload = await responseJson(response)
   if (!response.ok || payload.code !== 0) {
     const error = publicError(payload, `HTTP ${response.status}`, response.status)
@@ -163,7 +168,7 @@ export class ClaimAttemptQueue {
     return state
   }
 
-  async next({ timeout = 20_000, slider = null, clientRejected = null } = {}) {
+  async next({ timeout = 20_000, slider = null, clientRejected = null, expectedBusinessRejection = false } = {}) {
     const deadline = Date.now() + timeout
     try {
       while (Date.now() < deadline) {
@@ -188,6 +193,10 @@ export class ClaimAttemptQueue {
         await this.page.waitForTimeout(100)
         if (this.responses.length) continue
         if (state.businessSeq > this.state.businessSeq && state.businessResult === false) {
+          if (expectedBusinessRejection) {
+            this.state = state
+            continue
+          }
           const error = new Error("阿里云验证码客户端未接受本次验证")
           error.code = "CAPTCHA_CLIENT_REJECTED"
           throw error
@@ -245,10 +254,6 @@ async function dragSlider(page, events) {
   const attempts = []
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      if (attempt > 1) {
-        await refresh.waitFor({ state: "visible", timeout: 15_000 })
-        await refresh.click()
-      }
       await slider.waitFor({ state: "visible", timeout: 15_000 })
       await page.waitForTimeout(350 + Math.floor(Math.random() * 250))
       const sliderBox = await slider.boundingBox()
@@ -287,6 +292,8 @@ async function dragSlider(page, events) {
         attempts.push({ attempt, clientRejected: true })
         if (attempt < 3) {
           await page.waitForTimeout(650)
+          await refresh.waitFor({ state: "visible", timeout: 15_000 })
+          await refresh.click()
           continue
         }
         throw new Error("阿里云验证码未接受滑块验证")
@@ -317,6 +324,19 @@ async function importPlaywright(modulePath) {
 
 export function claimUserAgent(userAgent) {
   return String(userAgent || "").replace(/HeadlessChrome\//g, "Chrome/")
+}
+
+export function claimBrowserLaunchOptions({ channel = "", executablePath = "", headless = true, manual = false, proxy = null } = {}) {
+  return {
+    ...(channel ? { channel } : {}),
+    ...(executablePath ? { executablePath } : {}),
+    ...(proxy ? { proxy: playwrightProxy(proxy) } : {}),
+    headless,
+    args: [
+      "--disable-blink-features=AutomationControlled",
+      ...(manual ? ["--window-size=480,760"] : []),
+    ],
+  }
 }
 
 export async function dismissUpdateDialog(page, timeout = 5_000) {
@@ -490,6 +510,7 @@ export async function runPreparedClaim(page, access, prepared, {
   wait = (milliseconds) => page.waitForTimeout(milliseconds),
   random = Math.random,
   createAttemptQueue = (value) => new ClaimAttemptQueue(value),
+  slide = dragSlider,
   manual = false,
   manualTimeoutMs = 10 * 60_000,
   reuseCaptcha = false,
@@ -582,14 +603,41 @@ export async function runPreparedClaim(page, access, prepared, {
         }
       }
       if (!manual && Number(first.payload?.code) === 1000201) {
-        const sliderVisible = await page.locator("#aliyunCaptcha-sliding-slider").isVisible().catch(() => false)
-        if (!sliderVisible) throw publicError(first.payload, `HTTP ${first.status}`, first.status)
+        let rejection = publicError(first.payload, `HTTP ${first.status}`, first.status)
+        const deadline = Date.now() + 20_000
+        let secondaryRejections = 0
+        while (true) {
+          reportDiagnostic(onDiagnostic, "secondary-challenge-wait", { manual, attempt, code: 1000201 })
+          let secondary
+          try {
+            secondary = await events.next({
+              timeout: Math.max(1, deadline - Date.now()),
+              slider: page.locator("#aliyunCaptcha-sliding-slider"),
+              expectedBusinessRejection: true,
+            })
+          } catch (error) {
+            if (error?.code === "CAPTCHA_NO_RESPONSE") throw rejection
+            throw error
+          }
+          if (secondary.kind === "slider") break
+          if (secondary.kind !== "response") throw rejection
+          const secondaryCode = Number(secondary.payload?.code)
+          reportDiagnostic(onDiagnostic, "claim-response", { manual, attempt, status: secondary.status, code: secondaryCode })
+          if (secondaryCode === 0 || secondaryCode === 1000204) {
+            const result = resultFromClaim(secondary.payload, secondary.status)
+            await events.settleBusinessCallback()
+            return result
+          }
+          rejection = publicError(secondary.payload, `HTTP ${secondary.status}`, secondary.status)
+          secondaryRejections += 1
+          if (secondaryCode !== 1000201 || secondaryRejections >= 2 || Date.now() >= deadline) throw rejection
+        }
       } else if (manual || Number(first.payload?.code) !== 1000201) {
         throw publicError(first.payload, `HTTP ${first.status}`, first.status)
       }
     }
     if (manual) throw new Error("手动验证码未返回领取结果")
-    return await dragSlider(page, events)
+    return await slide(page, events)
   } finally {
     events.dispose()
   }
@@ -696,6 +744,7 @@ export function defaultBrowserChannel(platform = process.platform, env = process
 async function claimDailyPointsOnce({
   access,
   refresh = "",
+  proxy = null,
   headless = process.env.RACCOON_HEADLESS !== "0",
   channel = defaultBrowserChannel(),
   origin = process.env.RACCOON_CLAIM_ORIGIN || process.env.RACCOON_ORIGIN || "https://xiaohuanxiong.com",
@@ -710,7 +759,7 @@ async function claimDailyPointsOnce({
   const site = String(origin).replace(/\/+$/, "")
   let before
   try {
-    before = await settingInfo(token, site)
+    before = await settingInfo(token, site, proxy)
   } catch (error) {
     if (!error?.waf) throw error
   }
@@ -725,15 +774,7 @@ async function claimDailyPointsOnce({
   }
 
   const { chromium } = await importPlaywright(playwrightModule)
-  const browser = await chromium.launch({
-    ...(channel ? { channel } : {}),
-    ...(executablePath ? { executablePath } : {}),
-    headless,
-    args: [
-      "--disable-blink-features=AutomationControlled",
-      ...(manual ? ["--window-size=480,760"] : []),
-    ],
-  })
+  const browser = await chromium.launch(claimBrowserLaunchOptions({ channel, executablePath, headless, manual, proxy }))
   let browserPageReady = false
   try {
     const probe = await browser.newPage()
