@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+*.log
+*.tgz
+.DS_Store
+.task-tmp/
+test-results/
+playwright-report/
+raccoon-onboarding.json
+raccoon-top-balance.json
