@@ -15,7 +15,7 @@ test("the loopback trend service serves points and refuses foreign origins", asy
     const base = `http://127.0.0.1:${server.address().port}`
     const root = await fetch(`${base}/`)
     expect(root.status).toBe(200)
-    expect(root.headers.get("content-security-policy")).toContain("frame-ancestors * wails:")
+    expect(root.headers.get("content-security-policy")).not.toContain("frame-ancestors")
     expect(root.headers.get("content-security-policy")).toContain("script-src 'self'")
     expect(root.headers.get("content-security-policy")).toContain("connect-src 'none'")
     expect(await root.text()).toContain('src="chart.js"')
