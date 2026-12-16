@@ -63,7 +63,42 @@ export function fakeCaptchaSdk({
         return
       }
       const result = await config.captchaVerifyCallback("fixture-proof")
-      config.onBizResultCallback(result.bizResult)
+      const silentRejection = !result.captchaResult && ${JSON.stringify(["rejected-slider", "slider-retry"])}.includes(${JSON.stringify(mode)})
+      if (!silentRejection) config.onBizResultCallback(result.bizResult)
+      if (${JSON.stringify(mode === "slider-retry")} && !result.captchaResult) setTimeout(() => armSlider(true), 100)
+      return result
+    }
+    const submitChallenge = async () => {
+      if (${JSON.stringify(mode === "slider-client-retry")} && !window.__fixtureClientRejected) {
+        window.__fixtureClientRejected = true
+        document.querySelector("#aliyunCaptcha-sliding-refresh").style.display = "block"
+        return
+      }
+      return submit()
+    }
+    const armSlider = (scheduledSubmit = false) => {
+      const slider = document.querySelector("#aliyunCaptcha-sliding-slider")
+      const current = slider.cloneNode(true)
+      slider.replaceWith(current)
+      current.addEventListener("mousedown", () => {
+        if (scheduledSubmit) setTimeout(submitChallenge, 100)
+        else document.addEventListener("mouseup", submitChallenge, { once: true })
+      }, { once: true })
+    }
+    const showSlider = () => {
+      if (!document.querySelector("#fixture-slider")) {
+        document.body.insertAdjacentHTML("beforeend", \`
+          <div id="fixture-slider" style="position:fixed;left:50px;top:100px;width:320px;height:40px">
+            <div id="aliyunCaptcha-sliding-text-box" style="width:320px;height:40px"></div>
+            <div id="aliyunCaptcha-sliding-slider" style="position:absolute;left:0;top:0;width:40px;height:40px"></div>
+            <button id="aliyunCaptcha-sliding-refresh" style="display:none"></button>
+          </div>\`)
+      }
+      document.querySelector("#aliyunCaptcha-sliding-refresh").onclick = (event) => {
+        event.currentTarget.style.display = "none"
+        armSlider(true)
+      }
+      armSlider()
     }
     button.onclick = async () => {
       const manual = window.innerWidth <= 500
@@ -77,20 +112,15 @@ export function fakeCaptchaSdk({
         config.onClose("userDismiss")
         return
       }
-      if (${JSON.stringify(mode === "slider")}) {
-        document.body.insertAdjacentHTML("beforeend", \`
-          <div id="fixture-slider" style="position:fixed;left:50px;top:100px;width:320px;height:40px">
-            <div id="aliyunCaptcha-sliding-text-box" style="width:320px;height:40px"></div>
-            <div id="aliyunCaptcha-sliding-slider" style="position:absolute;left:0;top:0;width:40px;height:40px"></div>
-            <button id="aliyunCaptcha-sliding-refresh" style="display:none"></button>
-          </div>\`)
-        const slider = document.querySelector("#aliyunCaptcha-sliding-slider")
-        slider.addEventListener("mousedown", () => {
-          document.addEventListener("mouseup", submit, { once: true })
-        }, { once: true })
+      if (${JSON.stringify(["slider", "slider-retry", "slider-client-retry"].includes(mode))}) {
+        showSlider()
         return
       }
       await submit()
+      if (${JSON.stringify(mode === "rejected-slider")}) {
+        setTimeout(() => config.onBizResultCallback(false), 100)
+        setTimeout(showSlider, 400)
+      }
     }
   }`
 }
