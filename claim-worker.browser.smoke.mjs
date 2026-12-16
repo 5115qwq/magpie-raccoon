@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createServer } from "node:http"
+import { createServer, request as httpRequest } from "node:http"
 import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
+import { accountProxy } from "./account-proxy.mjs"
 import { claimDailyPoints, defaultBrowserChannel } from "./claim-worker.mjs"
 import { fakeCaptchaSdk } from "./claim-worker.fixture.mjs"
 const directory = dirname(fileURLToPath(import.meta.url))
@@ -80,6 +81,51 @@ async function runScenario(name, scenario) {
   })
   const address = server.address()
   const origin = `http://127.0.0.1:${address.port}`
+  const proxyRequests = []
+  let proxyServer
+  let proxy
+  let claimOrigin = origin
+  if (scenario.proxy) {
+    proxyServer = createServer((request, response) => {
+      const target = new URL(request.url)
+      proxyRequests.push({ path: target.pathname, authorization: request.headers["proxy-authorization"] || "" })
+      if (!request.headers["proxy-authorization"]) {
+        response.writeHead(407, { "Proxy-Authenticate": 'Basic realm="fixture-"' })
+        response.end()
+        return
+      }
+      const headers = { ...request.headers }
+      delete headers["proxy-authorization"]
+      delete headers["proxy-connection"]
+      const upstream = httpRequest({
+        hostname: "127.0.0.1",
+        port: Number(target.port),
+        path: `${target.pathname}${target.search}`,
+        method: request.method,
+        headers,
+      }, (incoming) => {
+        response.writeHead(incoming.statusCode || 502, incoming.headers)
+        incoming.pipe(response)
+      })
+      upstream.once("error", (error) => response.destroy(error))
+      request.pipe(upstream)
+    })
+    await new Promise((resolveListen, reject) => {
+      proxyServer.once("error", reject)
+      proxyServer.listen(0, "127.0.0.1", resolveListen)
+    })
+    proxy = accountProxy({ uid: "fixture-proxy-account" }, { proxy: {
+      mode: "http",
+      host: "127.0.0.1",
+      port: proxyServer.address().port,
+      username: "fixture-cliproxy-base",
+      password: "fixture-cliproxy-password",
+      region: "Rand",
+      stickyMinutes: 120,
+      sessionSeed: "fixture-session-seed",
+    } })
+    claimOrigin = `http://raccoon.fixture:${address.port}`
+  }
   globalThis.__raccoonClaimFixtureSdk = fakeCaptchaSdk(scenario.sdk)
   globalThis.__raccoonClaimFixtureCookieFailures = scenario.cookieFailures || 0
   let browser = globalThis.__raccoonClaimFixtureBrowser
@@ -101,7 +147,8 @@ async function runScenario(name, scenario) {
       headless: true,
       channel,
       executablePath,
-      origin,
+      origin: claimOrigin,
+      proxy,
       playwrightModule: fixtureModule,
       manualFallback: scenario.manualFallback,
       manualOnly: scenario.manualOnly,
@@ -110,12 +157,12 @@ async function runScenario(name, scenario) {
     if (scenario.during) await scenario.during({ claims, prepares, browsers, launchOptions })
     const result = await pending
     browser = globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
-    await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions })
+    await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
     return { name, ok: true, prepares: prepares.length, claims: claims.length }
   } catch (error) {
     browser = browser || globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
     if (scenario.rejected) {
-      await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions })
+      await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
       return { name, ok: true, rejected: error.code || error.message, prepares: prepares.length, claims: claims.length }
     }
     throw new Error(`${name}: ${error.stack || error}\nclaims=${claims.length} prepares=${prepares.length} launches=${launchOptions.length}`)
@@ -139,6 +186,10 @@ async function runScenario(name, scenario) {
     }
     server.closeAllConnections()
     await new Promise((resolveClose) => server.close(resolveClose))
+    if (proxyServer) {
+      proxyServer.closeAllConnections()
+      await new Promise((resolveClose) => proxyServer.close(resolveClose))
+    }
     delete globalThis.__raccoonClaimFixtureSdk
     delete globalThis.__raccoonClaimFixtureCookieFailures
     delete globalThis.__raccoonClaimFixtureBrowser
@@ -174,6 +225,28 @@ async function clickManualRetry({ browsers }, launchCount) {
   assert.fail(`manual retry button was not clickable${lastError ? `: ${lastError}` : ""}`)
 }
 const scenarios = {
+  "account-proxy": {
+    proxy: true,
+    sdk: { mode: "silent" },
+    async assert({ result, claims, prepares, launchOptions, proxy, proxyRequests }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 1)
+      assert.equal(claims.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.deepEqual(launchOptions[0].proxy, {
+        server: proxy.server,
+        username: proxy.username,
+        password: proxy.password,
+      })
+      assert.match(proxy.username, /-sid-[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz123456789]{8}-t-120$/)
+      assert.ok(!launchOptions[0].proxy.server.includes(proxy.username))
+      assert.ok(!launchOptions[0].proxy.server.includes(proxy.password))
+      const expectedAuth = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}`
+      for (const path of ["/api/web/office/v3/setting_info", "/work/home", "/api/web/points/v2/daily-claim/prepare", "/api/web/points/v2/daily-claim"]) {
+        assert.ok(proxyRequests.some((candidate) => candidate.path === path && candidate.authorization === expectedAuth), `missing authenticated proxy request for ${path}`)
+      }
+    },
+  },
   "waf-setting-info": {
     wafSettingInfo: true,
     sdk: { mode: "silent" },
@@ -219,6 +292,41 @@ const scenarios = {
     async assert({ result, claims }) {
       assert.equal(result.outcome, "claimed")
       assert.equal(claims.length, 1)
+    },
+  },
+  "rejected-then-delayed-slider": {
+    sdk: { mode: "rejected-slider" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-retry-after-sdk-reinit": {
+    sdk: { mode: "slider-retry" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-client-rejected-then-refresh": {
+    sdk: { mode: "slider-client-retry" },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 1)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
     },
   },
   "sdk-error": {
