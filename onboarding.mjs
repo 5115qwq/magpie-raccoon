@@ -1,7 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
-import { dirname } from "node:path"
 import { pointNumber } from "./points-usage.mjs"
+import { readJsonFileWithRetry, updateJsonFile } from "./json-file.mjs"
 
 export const ONBOARDING_TASKS = [
   {
@@ -51,20 +50,6 @@ function tokenKey(account) {
   return access ? `token-sha256:${createHash("sha256").update(access).digest("hex")}` : ""
 }
 
-function atomicJsonWrite(file, update) {
-  let current = {}
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8"))
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) current = parsed
-  } catch {}
-  const next = update(current)
-  mkdirSync(dirname(file), { recursive: true })
-  const temporary = `${file}.${process.pid}.tmp`
-  writeFileSync(temporary, JSON.stringify(next))
-  renameSync(temporary, file)
-  return next
-}
-
 export class OnboardingLedger {
   constructor(file) {
     this.file = file
@@ -106,58 +91,79 @@ export class OnboardingLedger {
   read(account) {
     const key = this.accountKey(account)
     if (!key) return normalizeOnboardingGrants(null, account?.onboardingSettled === true)
-    if (this.memory.has(key)) return { ...this.memory.get(key) }
+    const file = typeof this.file === "function" ? this.file() : this.file
     let value = null
     let all = {}
     try {
-      const parsed = JSON.parse(readFileSync(typeof this.file === "function" ? this.file() : this.file, "utf8"))
+      const parsed = readJsonFileWithRetry(file, {})
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) all = parsed
-    } catch {}
+    } catch (error) {
+      if (error?.code !== "ENOENT") return normalizeOnboardingGrants(null, account?.onboardingSettled === true)
+    }
     for (const alias of this.aliases(account, all)) {
       const candidate = normalizeOnboardingGrants(all[alias] || this.memory.get(alias))
       if (Object.keys(candidate).length) {
         value = { ...candidate, ...value }
       }
     }
-    const grants = normalizeOnboardingGrants(value, account?.onboardingSettled === true)
+    const cached = this.memory.get(key)
+    const grants = Object.keys(value ?? {}).length
+      ? normalizeOnboardingGrants({ ...cached, ...value }, account?.onboardingSettled === true)
+      : normalizeOnboardingGrants(cached, account?.onboardingSettled === true)
     this.memory.set(key, grants)
     return grants
   }
 
   async persist(account, latest) {
+    return this.write(account, latest)
+  }
+
+  mergedRecord(all, account, latest, taskKey = "") {
+    const key = this.accountKey(account)
+    const aliases = new Set(this.aliases(account, all))
+    const merged = {}
+    for (const alias of aliases) Object.assign(merged, normalizeOnboardingGrants(all[alias] || this.memory.get(alias)))
+    const settled = normalizeOnboardingGrants(taskKey ? { ...merged, [taskKey]: latest[taskKey] } : { ...merged, ...latest })
+    const updated = { ...all, [key]: settled }
+    const identity = stableIdentity(account)
+    if (identity) updated[key].uid = identity
+    for (const alias of aliases) {
+      // A same-token hash alias is proof of identity. A bare display-name
+      // record is not: keep it for its original seat rather than destroy
+      // it while inheriting a legacy desktop settlement. Bind an old
+      // unowned record once claimed, so a same-name seat cannot inherit
+      // it later. Keep that proof only on disk, never as a grant marker.
+      if (alias === key) continue
+      if (!alias.startsWith("id:")) delete updated[alias]
+      else if (identity) updated[alias] = { ...normalizeOnboardingGrants(all[alias]), uid: identity }
+    }
+    return updated
+  }
+
+  remember(account, next) {
+    const key = this.accountKey(account)
+    if (key) {
+      const grants = normalizeOnboardingGrants(next[key])
+      this.memory.set(key, grants)
+      // Keep a renewed token's legacy alias pointing at the same in-memory
+      // settlement until the next durable write migrates it too.
+      for (const alias of this.aliases(account)) if (this.memory.has(alias)) this.memory.set(alias, grants)
+    }
+    return { ...normalizeOnboardingGrants(next[key]) }
+  }
+
+  async write(account, latest, taskKey = "") {
     const key = this.accountKey(account)
     if (!key) {
       return { ...latest, persistenceError: "账号没有稳定身份，首登结算仅在本次生效" }
     }
     try {
       const file = typeof this.file === "function" ? this.file() : this.file
-      const aliases = new Set()
-      const next = atomicJsonWrite(file, (all) => {
-        for (const alias of this.aliases(account, all)) aliases.add(alias)
-        const merged = {}
-        for (const alias of aliases) Object.assign(merged, normalizeOnboardingGrants(all[alias] || this.memory.get(alias)))
-        const settled = normalizeOnboardingGrants({ ...merged, ...latest })
-        const updated = { ...all, [key]: settled }
-        const identity = stableIdentity(account)
-        if (identity) updated[key].uid = identity
-        for (const alias of aliases) {
-          // A same-token hash alias is proof of identity. A bare display-name
-          // record is not: keep it for its original seat rather than destroy
-          // it while inheriting a legacy desktop settlement. Bind an old
-          // unowned record once claimed, so a same-name seat cannot inherit
-          // it later. Keep that proof only on disk, never as a grant marker.
-          if (alias === key) continue
-          if (!alias.startsWith("id:")) delete updated[alias]
-          else if (identity) updated[alias] = { ...normalizeOnboardingGrants(all[alias]), uid: identity }
-        }
-        return updated
+      const next = await updateJsonFile(file, {}, (stored) => {
+        const all = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}
+        return this.mergedRecord(all, account, latest, taskKey)
       })
-      const grants = normalizeOnboardingGrants(next[key])
-      this.memory.set(key, grants)
-      // Keep a renewed token's legacy alias pointing at the same in-memory
-      // settlement until the next durable write migrates it too.
-      for (const alias of this.aliases(account)) if (this.memory.has(alias)) this.memory.set(alias, grants)
-      return { ...grants }
+      return this.remember(account, next)
     } catch (error) {
       const grants = normalizeOnboardingGrants(latest)
       this.memory.set(key, grants)
@@ -165,9 +171,9 @@ export class OnboardingLedger {
     }
   }
 
-  async store(account, latest) {
+  async store(account, latest, taskKey = "") {
     try {
-      return await this.persist(account, latest)
+      return await this.persist(account, latest, taskKey)
     } catch (error) {
       const key = this.accountKey(account)
       const grants = normalizeOnboardingGrants(latest)
@@ -178,7 +184,7 @@ export class OnboardingLedger {
 
   async mark(account, taskKey) {
     if (!ONBOARDING_TASKS.some((task) => task.key === taskKey)) throw new Error("未知小浣熊首登任务")
-    return this.store(account, { ...this.read(account), [taskKey]: Date.now() })
+    return this.store(account, { ...this.read(account), [taskKey]: Date.now() }, taskKey)
   }
 
   async flush(account) {
