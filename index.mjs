@@ -13,11 +13,14 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "no
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
 import { claimDailyPoints } from "./claim-worker.mjs"
-import { accountProxy, normalizeProxyConfig, proxyFetch } from "./account-proxy.mjs"
+import { accountProxy, normalizeProxyConfig, proxyFetch, resetProxyAgents } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 import { OnboardingLedger, claimOnboarding, reconcileOnboardingRewards } from "./onboarding.mjs"
+import { dailyBillSnapshot, readCheckinSummary, resolveAccountUid } from "./points-dashboard.mjs"
+import { recordDailyStats } from "./daily-stats.mjs"
 import { startPointsPage, writePointsPanelSnapshot } from "./points-page.mjs"
 import { recordBalancePoint } from "./points-trend.mjs"
+import { flushJsonFileWrites, updateJsonFile } from "./json-file.mjs"
 import {
   componentPoolWindows,
   formatPoints,
@@ -1717,7 +1720,7 @@ function dailyPoolLimit(bills, dailyRemain, dailyUnexpired) {
   return known ? dailyUnexpired : Math.max(DAILY_POOL_CAP, dailyRemain, dailyUnexpired)
 }
 
-async function queryUsage(token, account = "") {
+async function queryUsage(token, account = "", capture = null) {
   const [balanceRead, entitlement, bills, spending] = await Promise.all([
     availablePoints(token).then((value) => ({ value }), (error) => ({ error })),
     apiGetJson("/api/web/auth/v1/entitlement_info", token).catch(() => null),
@@ -1739,6 +1742,10 @@ async function queryUsage(token, account = "") {
   const spendingRows = spending?.items ?? (Array.isArray(bills?.items) && bills.items.some((item) => Number(item?.points) < 0) ? bills.items : [])
   const spendingComplete = spending ? !spending.full : spendingRows.length ? !bills?.full : true
   const consumption = summarizePointConsumption(spendingRows, { complete: spendingComplete })
+  if (capture) {
+    capture.items = spending ? spendingRows : (bills?.items ?? []).filter((item) => String(item?.biz_type ?? "") === "daily_grant")
+    capture.complete = Boolean(spending && !spending.full)
+  }
 
   // a daily_grant created today is the day's credits claimed: the claim
   // button (CLAIM_ACTION) goes, without waiting for the next day's check-in
@@ -1829,7 +1836,7 @@ async function queryUsage(token, account = "") {
     const usedPts = Math.max(0, limit - dailyRemain)
     const dailyNext = nextToRunOut(heldByGrants(live.filter((g) => g.daily), dailyRemain))
     windows.push({
-      name: "Daily pool",
+      name: "每日积分池",
       used: limit > 0 ? (100 * usedPts) / limit : 0,
       display: `${usedPts} / ${limit}`,
       amount: usedPts,
@@ -1844,7 +1851,7 @@ async function queryUsage(token, account = "") {
   if (settledTotal) {
     const used = grantedFromBills - avail
     windows.push({
-      name: "Credits",
+      name: "积分余额",
       used: (100 * used) / grantedFromBills,
       display: `${used} / ${grantedFromBills}`,
       amount: used,
@@ -1858,7 +1865,7 @@ async function queryUsage(token, account = "") {
     // bill, keep the routing window balance-only instead of inventing a
     // near-full percentage from the small decline since observation began.
     windows.push({
-      name: "Credits",
+      name: "积分余额",
       balance: avail,
       unit: "credits",
       ...(observedAt ? { asOf: observedAt, partial: true } : {}),
@@ -2054,7 +2061,7 @@ const CLAIM_PAGE = `${SITE}/work`
 // explicit click bypasses automatic backoff, but still uses the serial queue.
 const CLAIM_ACTION = {
   id: "daily-claim",
-  label: "Verify & claim daily credits",
+  label: "验证并领取每日积分",
   labels: { zh: "手动验证领取", "zh-TW": "手動驗證領取", ja: "手動で認証して受け取る", de: "Manuell bestätigen und abholen" },
 }
 
@@ -2083,12 +2090,6 @@ const claimDiagnosticFile = () => join(dirname(topBalanceFile()), "raccoon-claim
 function recordClaimDiagnostic(event) {
   if (process.env.RACCOON_CLAIM_DIAGNOSTICS === "0") return
   try {
-    const file = claimDiagnosticFile()
-    let rows = []
-    try {
-      const stored = JSON.parse(readFileSync(file, "utf8"))
-      if (Array.isArray(stored)) rows = stored.slice(-199)
-    } catch {}
     const row = {
       at: new Date().toISOString(),
       stage: String(event?.stage || "unknown").replace(/[^a-z0-9-]/gi, "").slice(0, 60) || "unknown",
@@ -2110,11 +2111,11 @@ function recordClaimDiagnostic(event) {
         .replace(/[A-Za-z0-9_-]{32,}/g, "<redacted>")
         .slice(0, 240)
     }
-    rows.push(row)
-    mkdirSync(dirname(file), { recursive: true })
-    const temporary = `${file}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify(rows, null, 2))
-    renameSync(temporary, file)
+    void updateJsonFile(claimDiagnosticFile(), [], (stored) => {
+      const rows = Array.isArray(stored) ? stored.slice(-199) : []
+      rows.push(row)
+      return rows
+    }).catch(() => {})
   } catch {}
 }
 
@@ -2144,15 +2145,14 @@ function setClaimWait(account, day) {
   if (!account) return
   claimWaiting.set(account, day)
   try {
-    const file = claimWaitFile()
-    const all = readClaimWaits()
-    if ((all[account] ?? "") === day) return
-    if (day) all[account] = day
-    else delete all[account]
-    mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(all))
-    renameSync(tmp, file)
+    void updateJsonFile(claimWaitFile(), {}, (stored) => {
+      const all = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}
+      if ((all[account] ?? "") === day) return all
+      const next = { ...all }
+      if (day) next[account] = day
+      else delete next[account]
+      return next
+    }).catch(() => {})
   } catch {}
 }
 
@@ -2177,18 +2177,19 @@ function serializeDailyClaim(run) {
   return pending
 }
 
-async function runDailyClaim(a, runner, { forceSerial = false, manual = false, proxy = null } = {}) {
+async function runDailyClaim(a, runner, { forceSerial = false, manual = false, headedManual = false, proxy = null } = {}) {
   const key = checkInAccount(a)
   if (claimInFlight.has(key)) return claimInFlight.get(key)
   const run = async () => {
-    const blocked = manual ? null : claimRetryBlock(key)
+    const blocked = (manual || headedManual) ? null : claimRetryBlock(key)
     if (blocked) return { outcome: "backoff", ...blocked }
     try {
       const result = await runner({
         access: a.access,
         refresh: a.refresh || "",
         ...(proxy ? { proxy } : {}),
-        ...(manual ? { manualOnly: true } : {}),
+        ...((manual || headedManual) ? { manualOnly: true } : {}),
+        ...(headedManual ? { manualFallback: false, headless: false, manualTimeoutMs: 10 * 60_000 } : {}),
         ...(runner === claimDailyPoints ? { onDiagnostic: recordClaimDiagnostic } : {}),
       })
       if (result?.outcome === "claimed") clearClaimRetry(key, { captchaSolved: true })
@@ -2212,7 +2213,7 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false, p
     }
   }
   const pending = (runner === claimDailyPoints || forceSerial ? serializeDailyClaim(run) : Promise.resolve().then(run))
-    .finally(() => claimInFlight.delete(key))
+    .finally(() => { if (claimInFlight.get(key) === pending) claimInFlight.delete(key) })
   claimInFlight.set(key, pending)
   return pending
 }
@@ -2232,7 +2233,7 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false, p
 //   - bills that can't be read after the call: failed, tried again later.
 // A before-read that fails leaves only claimed from done untold: a grant
 // today then reads done, never claimed.
-async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false, proxy = null } = {}) {
+async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false, headedManual = false, proxy = null } = {}) {
   const token = a.access
   const today = beijingTodayKey()
   const claimAccount = checkInAccount(a)
@@ -2291,7 +2292,7 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, 
   }
   const dailyClaimFailure = (reason, { captchaRejected = false, retryAt } = {}) => {
     const nextRetryAt = retryAt ?? scheduleClaimRetry(claimAccount, { captchaRejected })
-    const failureMessage = `自动领取每日积分失败：${reason}；${manualClaimEnabled() ? DAILY_CLAIM_HINT : AUTO_DAILY_CLAIM_RETRY_HINT}`
+    const failureMessage = `${headedManual ? "手动" : "自动"}领取每日积分失败：${reason}；${(headedManual || manualClaimEnabled()) ? DAILY_CLAIM_HINT : AUTO_DAILY_CLAIM_RETRY_HINT}`
     return {
       outcome: "failed",
       ...(onboardingPts > 0 ? { credit: onboardingPts } : {}),
@@ -2318,7 +2319,7 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, 
 
   if (!dailyGrantAlreadyToday && (claim === "claimable" || settingInfoWaf) && process.env.RACCOON_AUTO_CLAIM !== "0") {
     try {
-      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner, proxy })
+      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner, headedManual, proxy })
       if (result?.outcome === "backoff") {
         return dailyClaimFailure(
           result.kind === "circuit"
@@ -2765,13 +2766,54 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   const dedupeOn = () => {
     try { return magpie?.option?.(PROVIDER_ID, "body_dedupe") !== false } catch { return true }
   }
+  const headedManualOn = () => {
+    try {
+      const value = magpie?.option?.(PROVIDER_ID, "headed_manual_claim")
+      if (typeof value === "boolean") return value
+    } catch {}
+    return options?.headed_manual_claim === true
+  }
   const pointsHistory = () => join(dirname(topBalanceFile()), "raccoon-points-history.json")
   const hostPointsHistory = () => join(dirname(topBalanceFile()), "balance-history.json")
+  const configDir = () => dirname(topBalanceFile())
+  const authFile = () => join(configDir(), "plugin-auth.json")
+  const checkinFile = () => join(configDir(), "plugin-checkin.json")
+  const settingsFile = () => join(configDir(), "settings.json")
+  const dailyStatsFile = () => join(configDir(), "raccoon-daily-stats.json")
+  let pointsServer = null
+  let pointsStarting = null
+  let pointsClosed = false
+  let pointsClose = null
+  const pointsAbort = new AbortController()
+  const overview = ({ account = "", now = Date.now() } = {}) => {
+    const uid = resolveAccountUid(authFile(), account)
+    return {
+      now: new Date(now).toISOString(),
+      checkin: readCheckinSummary({ authFile: authFile(), checkinFile: checkinFile(), settingsFile: settingsFile(), now, account: uid }),
+      ...dailyBillSnapshot(dailyStatsFile(), { account: uid, now }),
+      autoClaim: process.env.RACCOON_AUTO_CLAIM !== "0",
+    }
+  }
   if (magpie) {
     const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
     const history = pointsHistory()
-    void startPointsPage({ port, file: history, hostFile: hostPointsHistory() }).catch(() => {})
-    writePointsPanelSnapshot(history, undefined, hostPointsHistory())
+    pointsStarting = startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview, signal: pointsAbort.signal, onStatus: ({ state }) => {
+      if (state === "waiting") void client.app?.log?.({ body: { service: PROVIDER_ID, level: "warn", message: "积分趋势页面正在等待旧宿主释放端口，释放后会自动恢复" } })
+      if (state === "ready") void client.app?.log?.({ body: { service: PROVIDER_ID, level: "info", message: "积分趋势页面已恢复" } })
+    } })
+    void pointsStarting.then((server) => {
+      if (pointsClosed) {
+        void server.close()
+        return
+      }
+      pointsServer = server
+      server.on("error", (error) => {
+        void client.app?.log?.({ body: { service: PROVIDER_ID, level: "error", message: `积分趋势服务错误：${error?.message || error}` } })
+      })
+    }, (error) => {
+      void client.app?.log?.({ body: { service: PROVIDER_ID, level: "error", message: `积分趋势服务启动失败：${error?.message || error}` } })
+    })
+    writePointsPanelSnapshot(history, undefined, hostPointsHistory(), overview)
   }
   const billCredits = new BillCreditMatcher(async (credential) => await readBillsV2(credential.access, "all", 1), {
     timeoutMs: billCreditTimeoutMs(),
@@ -2788,13 +2830,15 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
     if (cached && cached.until > Date.now()) throw cached.error
     if (cached) usageFailures.delete(key)
     if (usageInFlight.has(key)) return usageInFlight.get(key)
-    const pending = queryUsage(a.access, usageAccount(a))
-      .then((result) => {
+    const capture = {}
+    const pending = queryUsage(a.access, usageAccount(a), capture)
+      .then(async (result) => {
         usageFailures.delete(key)
         if (magpie && !result.stale) {
           const amount = Number.parseFloat(String(result.balance ?? "").replace(/,/g, ""))
-          if (Number.isFinite(amount)) recordBalancePoint(pointsHistory(), usageAccount(a), amount)
-          writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory())
+          if (Number.isFinite(amount)) await recordBalancePoint(pointsHistory(), usageAccount(a), amount)
+          if (capture.items) await recordDailyStats(dailyStatsFile(), a, capture)
+          writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory(), overview)
         }
         return result
       })
@@ -2808,6 +2852,16 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   }
 
   return {
+    async close() {
+      pointsClose ??= (async () => {
+        pointsClosed = true
+        pointsAbort.abort()
+        if (pointsStarting) await pointsStarting.then((server) => server.close(), () => {})
+        else await pointsServer?.close()
+        await flushJsonFileWrites()
+      })()
+      await pointsClose
+    },
     // the conversation a request belongs to, for the loader's fetch to name
     // its session and turn with
     "chat.headers": async (input, output) => {
@@ -2858,6 +2912,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           label: "请求体无损去重",
           description: "（默认开）只折叠可证明重复的消息（相邻语义全等 / 重复 system），不丢信息；小浣熊按输入 token 计积分，重复部分不再重复扣费。",
           default: true,
+        },
+        {
+          key: "headed_manual_claim",
+          label: "有头手动签到",
+          description: "开启后，每日签到会打开可见的浏览器窗口，由你手动完成安全验证并领取积分，最多等待 10 分钟；关闭时使用自动滑块。自动滑块经常被验证码拒绝时建议开启。",
+          default: false,
         },
       ],
       async refresh(auth) {
@@ -3226,6 +3286,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             try {
               return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
                 serializeClaimRunner: options?.serializeClaimRunner === true,
+                headedManual: headedManualOn(),
                 proxy: accountProxy(a, options),
               })
             } catch (e) {
@@ -3233,6 +3294,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
                 ;({ a } = await currentAuth(client, a, true, { getAuth }))
                 return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
                   serializeClaimRunner: options?.serializeClaimRunner === true,
+                  headedManual: headedManualOn(),
                   proxy: accountProxy(a, options),
                 })
               }
@@ -3330,4 +3392,6 @@ export const _internal = {
   sameStableAccount,
   accountProxy,
   proxyFetch,
+  resetProxyAgents,
+  flushStateWrites: flushJsonFileWrites,
 }
