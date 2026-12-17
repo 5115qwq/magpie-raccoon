@@ -72,6 +72,15 @@ export class BillCreditMatcher {
     this.maxPending = Math.max(1, Math.trunc(Number(maxPending) || 128))
     this.now = now
     this.wait = wait ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+    this.timeout = wait
+      ? (ms) => this.wait(ms).then(() => null)
+      : (ms) => {
+        let timer
+        const pending = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), ms)
+        })
+        return { pending, cancel: () => clearTimeout(timer) }
+      }
     this.retryWait = (ms) => {
       if (ms > 0) return this.wait(ms)
       // A zero-delay timer must still be referenced: an unref'ed timer is
@@ -79,6 +88,7 @@ export class BillCreditMatcher {
       return new Promise((resolve) => setTimeout(resolve, 0))
     }
     this.pause = (ms) => ms > 0 ? this.retryWait(ms) : Promise.resolve()
+    this.deadline = () => this.now() + this.timeoutMs
     this.pending = new Map()
     this.active = new Map()
     this.accountBackoff = new Map()
@@ -129,7 +139,7 @@ export class BillCreditMatcher {
     if (request.state !== "pending" || this.pending.get(request.id) !== request) return request.hasResult ? request.settled : null
     const { id, key, credential, account } = request
     const activeKey = `${account}\0${key}`
-    const deadline = this.now() + this.timeoutMs
+    const deadline = this.deadline()
     try {
       for (;;) {
         if (request.state !== "pending") return request.hasResult ? request.settled : null
@@ -162,9 +172,14 @@ export class BillCreditMatcher {
                   const settled = new Set(result.value.credits.keys())
                   for (const item of requests) if (settled.has(item.id)) this.finish(item, credits.get(item.id))
                 } else {
-                  // A failed read is retried by this request's own bounded
-                  // poll; the one-minute backoff starts only when it gives up.
-                  this.accountBackoff.delete(name)
+                  if (result.reason?.waf) {
+                    const until = this.now() + 60_000
+                    this.accountBackoff.set(name, until)
+                    for (const item of requests) if (item.state === "pending") this.finish(item, null)
+                  } else {
+                    // Ordinary transient reads retry within this request's bound.
+                    this.accountBackoff.delete(name)
+                  }
                 }
               }
               for (const item of pending) {
@@ -178,15 +193,23 @@ export class BillCreditMatcher {
             })
           this.flight = flight
         }
-        const credits = await this.flight
+        const timeout = this.timeout(Math.max(0, deadline - this.now()))
+        const timed = timeout && typeof timeout.cancel === "function" ? timeout : { pending: timeout, cancel: () => {} }
+        let credits
+        try {
+          credits = await Promise.race([this.flight, timed.pending])
+        } finally {
+          timed.cancel()
+        }
         if (request.state !== "pending") return request.hasResult ? request.settled : null
-        if (this.now() >= deadline) return null
+        if (credits === null) return null
+        if (this.now() > deadline) return null
         await this.pause(Math.min(this.intervalMs, Math.max(0, deadline - this.now())))
       }
     } finally {
       if (this.active.get(activeKey) === id) this.active.delete(activeKey)
-      if (request.state === "pending") {
-        this.pending.delete(id)
+      if (request.state === "pending" && this.pending.get(id) === request) {
+        this.finish(request, null)
         this.accountBackoff.set(account, this.now() + 60_000)
       }
     }
