@@ -44,8 +44,46 @@ test("late bills are retried within the bound and WAF reads back off per account
   }, { timeoutMs: 20, intervalMs: 5, now: () => now, wait: async (ms) => { now += ms } })
   const credential = { access: "a" }
   const key = matcher.track("s:t", credential, "a")
-  expect(await matcher.settle(key)).toBe(3.25)
+  expect(await matcher.settle(key)).toBeNull()
+  expect(calls).toBe(1)
+  now += 60_000
+  const retry = matcher.track("s:t", credential, "a")
+  expect(await matcher.settle(retry)).toBe(3.25)
   expect(calls).toBe(2)
+})
+
+test("a timed-out request is settled and removed from future reads", async () => {
+  let now = 0
+  let reads = 0
+  const matcher = new BillCreditMatcher(async () => {
+    reads++
+    return []
+  }, { timeoutMs: 5, intervalMs: 0, now: () => now, wait: async (ms) => { now += ms } })
+  const first = matcher.track("s:expired", { access: "fixture" }, "account")
+  expect(await matcher.settle(first)).toBeNull()
+  expect(first.state).toBe("done")
+  expect(matcher.pending.size).toBe(0)
+  expect(matcher.active.size).toBe(0)
+  now += 60_001
+  const second = matcher.track("s:next", { access: "fixture" }, "account")
+  expect(second).not.toBe(first)
+  expect(await matcher.settle(second)).toBeNull()
+  expect(reads).toBe(2)
+})
+
+test("a slow bill read cannot hold a response past its timeout", async () => {
+  let now = 0
+  let release
+  const matcher = new BillCreditMatcher(async () => {
+    await new Promise((resolve) => { release = resolve })
+    return { items: [debit("late", "s:slow", -1)] }
+  }, { timeoutMs: 5, intervalMs: 0, now: () => now, wait: async (ms) => { now += ms } })
+  const request = matcher.track("s:slow", { access: "fixture" }, "account")
+  expect(await matcher.settle(request)).toBeNull()
+  expect(now).toBe(5)
+  expect(matcher.pending.size).toBe(0)
+  release()
+  await matcher.flight
 })
 
 test("two plugin calls in one vendor turn never book the turn twice", async () => {
