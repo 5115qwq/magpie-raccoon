@@ -9,6 +9,7 @@ const CLIPROXY_SID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz1
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
 const SENSITIVE_HEADERS = ["authorization", "cookie", "proxy-authorization"]
 const agents = new Map()
+const socksRelays = new Map()
 
 function text(value, fallback = "") {
   return typeof value === "string" ? value.trim() : fallback
@@ -205,10 +206,12 @@ export async function startBrowserProxyRelay(proxyValue) {
           const firstLineEnd = first.indexOf("\r\n")
           const method = line.slice(0, line.indexOf(" "))
           const version = line.slice(line.lastIndexOf(" ") + 1)
-          remote.write(Buffer.concat([
-            Buffer.from(`${method} ${target.pathname}${target.search} ${version}`, "latin1"),
-            first.subarray(firstLineEnd),
-          ]))
+          const headerEnd = first.indexOf("\r\n\r\n")
+          if (headerEnd < 0) throw new Error("incomplete proxy request headers")
+          const headers = first.subarray(firstLineEnd + 2, headerEnd).toString("latin1").split("\r\n")
+            .filter((line) => !/^Host:/i.test(line))
+          const head = `${method} ${target.pathname}${target.search} ${version}\r\nHost: ${target.host}\r\n${headers.join("\r\n")}\r\n\r\n`
+          remote.write(Buffer.concat([Buffer.from(head, "latin1"), first.subarray(headerEnd + 4)]))
         }
         pair(client, remote)
       } catch {
@@ -319,7 +322,8 @@ async function proxyAgent(proxy) {
     throw error
   }
   if (!agents.has(proxy.url)) {
-    agents.set(proxy.url, new ProxyAgent({ getProxyForUrl: () => proxy.url }))
+    const agent = new ProxyAgent({ getProxyForUrl: () => proxy.url })
+    agents.set(proxy.url, agent)
     if (agents.size > 256) {
       const oldest = agents.keys().next().value
       agents.get(oldest)?.destroy?.()
@@ -346,6 +350,7 @@ function redirectedUrl(location, current) {
 async function requestOnce(url, request, body, agent) {
   const transport = url.protocol === "https:" ? https : http
   const headers = new Headers(request.headers)
+  headers.set("host", url.host)
   if (body && !headers.has("content-length") && !headers.has("transfer-encoding")) {
     headers.set("content-length", String(body.byteLength))
   }
@@ -392,7 +397,8 @@ async function agentFetch(input, init, proxy) {
         request = new Request(next, { method: "GET", headers, redirect: request.redirect, signal: request.signal })
         body = null
       } else {
-        request = new Request(next, { method: request.method, headers, body, redirect: request.redirect, signal: request.signal })
+        const replay = body ? new Blob([body]) : undefined
+        request = new Request(next, { method: request.method, headers, body: replay, redirect: request.redirect, signal: request.signal })
       }
       url = next
       followed = true
@@ -413,6 +419,41 @@ async function agentFetch(input, init, proxy) {
 export async function proxyFetch(input, init = {}, proxyValue, fallbackFetch = globalThis.fetch) {
   const proxy = parsedProxy(proxyValue)
   if (!proxy) return fallbackFetch(input, init)
+  if (proxy.mode === "socks5") {
+    let pending = socksRelays.get(proxy.url)
+    if (!pending) {
+      pending = startBrowserProxyRelay(proxy).catch((error) => {
+        if (socksRelays.get(proxy.url) === pending) socksRelays.delete(proxy.url)
+        throw error
+      })
+      socksRelays.set(proxy.url, pending)
+      if (socksRelays.size > 256) {
+        const oldest = socksRelays.keys().next().value
+        if (oldest !== proxy.url) {
+          const stale = socksRelays.get(oldest)
+          socksRelays.delete(oldest)
+          void stale?.then((relay) => relay.close()).catch(() => {})
+        }
+      }
+    }
+    const relay = await pending
+    const relayUrl = relay.server
+    const local = { ...proxy, mode: "http", url: relayUrl }
+    if (process.versions?.bun) {
+      try {
+        return await fallbackFetch(input, { ...init, proxy: relayUrl })
+      } catch (error) {
+        await resetSocksRelay(proxy.url, pending)
+        throw safeProxyError(error, proxy)
+      }
+    }
+    try {
+      return await agentFetch(input, init, local)
+    } catch (error) {
+      await resetSocksRelay(proxy.url, pending)
+      throw safeProxyError(error, proxy)
+    }
+  }
   try {
     if (proxy.mode === "http" && process.versions?.bun) {
       return await fallbackFetch(input, { ...init, proxy: proxy.url })
@@ -423,7 +464,16 @@ export async function proxyFetch(input, init = {}, proxyValue, fallbackFetch = g
   }
 }
 
-export function resetProxyAgents() {
+async function resetSocksRelay(url, pending) {
+  if (socksRelays.get(url) !== pending) return
+  socksRelays.delete(url)
+  await pending.then((relay) => relay.close()).catch(() => {})
+}
+
+export async function resetProxyAgents() {
   for (const agent of agents.values()) agent?.destroy?.()
   agents.clear()
+  const relays = [...socksRelays.values()]
+  socksRelays.clear()
+  await Promise.allSettled(relays.map(async (pending) => (await pending).close()))
 }
