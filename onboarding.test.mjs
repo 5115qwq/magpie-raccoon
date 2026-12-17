@@ -305,6 +305,18 @@ test("merges each task with records written by another ledger", async () => {
   await expect(first.mark(account("one"), "not-a-task")).rejects.toThrow("未知小浣熊首登任务")
 })
 
+test("does not restore stale memory over a task written by another ledger", async () => {
+  const first = new OnboardingLedger(file)
+  const second = new OnboardingLedger(file)
+  const seat = account("one")
+  expect(second.read(seat)).toEqual({})
+  await first.mark(seat, "desktop_login_grant")
+  await second.mark(seat, "mobile_login_grant")
+  await first.mark(seat, "desktop_login_grant")
+  const restarted = new OnboardingLedger(file)
+  expect(Object.keys(restarted.read(seat)).sort()).toEqual(["desktop_login_grant", "mobile_login_grant"])
+})
+
 test("retains other accounts if a concurrent memory snapshot already has local state", async () => {
   const ledger = new OnboardingLedger(file)
   mkdirSync(join(directory, "nested"), { recursive: true })
