@@ -3,7 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' data:; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self' http://127.0.0.1:* http://localhost:* https: wails:; base-uri 'none'; form-action 'none'">
   <title>商汤小浣熊 · 积分与出口 IP</title>
   <style>
     :root { color-scheme:dark; --proxy-line:var(--magpie-border,#303139); --proxy-muted:var(--magpie-muted,#92939e); --proxy-error:#e78591; --proxy-ok:#66c596; }
@@ -26,14 +25,16 @@
     #save-status { color:var(--proxy-muted); }
     #save-status.error { color:var(--proxy-error); }
     #save-status.ok { color:var(--proxy-ok); }
-    #trend-wrap { max-width:1240px; min-height:520px; margin:0 auto; }
-    #trend { display:block; width:100%; height:calc(100vh - 100px); min-height:620px; border:0; }
+    #trend-wrap { max-width:1240px; min-height:900px; margin:0 auto; }
     #status { max-width:1040px; margin:12px auto; color:var(--proxy-muted); }
     #status.error { color:var(--proxy-error); white-space:pre-wrap; }
     @media (max-width:760px) { body { padding:12px; } .grid { grid-template-columns:repeat(2,minmax(120px,1fr)); } }
     @media (max-width:420px) { .grid { grid-template-columns:1fr; } .wide { grid-column:auto; } }
   </style>
+  <link rel="stylesheet" href="chart.css">
   <script src="_magpie/bridge.js"></script>
+  <script src="trend.js" defer></script>
+  <script src="chart.js" defer></script>
   <script src="points-loader.js" defer></script>
 </head>
 <body>
@@ -74,7 +75,7 @@
       </div>
     </form>
   </details>
-  <p id="status">正在打开积分趋势…</p>
-  <div id="trend-wrap" hidden><iframe id="trend" title="商汤小浣熊积分趋势"></iframe></div>
+  <p id="status" hidden></p>
+  <div id="trend-wrap"><main id="app"><div class="empty">正在读取积分历史…</div></main></div>
 </body>
 </html>
