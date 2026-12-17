@@ -291,6 +291,27 @@ async function setupPlugin(ctx, fn, live) {
   }
 
   const hooks = (await fn({ client, directory, worktree: directory, project: {}, serverUrl: undefined, $: undefined }, {})) ?? {}
+  let initialized = false
+  let cleaned = false
+  const cleanup = async () => {
+    if (cleaned || typeof hooks.close !== "function") return
+    let timer
+    try {
+      await Promise.race([
+        (async () => { await hooks.close() })(),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 5_000)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+      cleaned = true
+    }
+  }
+  live.disposes ??= []
+  live.disposes.push(cleanup)
+  try {
   const cfg = { provider: {} }
   try {
     await hooks.config?.(cfg)
@@ -525,8 +546,10 @@ async function setupPlugin(ctx, fn, live) {
       again = true
       return refreshing
     }
+    if (!live.on) return Promise.resolve().then(() => warmed())
     refreshing = (async () => {
       try {
+        if (!live.on) return
         if (!authID || !source.has(authID)) return
         const s = source.get(authID)
         const connection = await ctx.integration.connection.active(authID).catch(() => undefined)
@@ -563,15 +586,19 @@ async function setupPlugin(ctx, fn, live) {
         await ctx.model?.reload?.()
       } finally {
         refreshing = null
-        if (again && live.on) {
+        const followUp = again && live.on
+        if (followUp) {
           again = false
-          void refresh()
+          void refresh().catch(() => {})
         }
+        if (!live.on && !followUp) warmed?.().catch(() => {})
       }
     })()
     return refreshing
   }
 
+  live.refresh ??= []
+  live.refresh.push(refresh)
   if (authID && ctx.event?.subscribe)
     void (async () => {
       try {
@@ -582,9 +609,9 @@ async function setupPlugin(ctx, fn, live) {
           if (!live.on) return
           if (event?.type === "credential.switched" && event?.data?.integrationID === authID) {
             loaded = null
-            await refresh()
+            await refresh().catch(() => {})
           } else if (event?.type === "credential.updated" && (await stateOf()) !== readFor) {
-            await refresh()
+            await refresh().catch(() => {})
           }
         }
       } catch {}
@@ -611,9 +638,15 @@ async function setupPlugin(ctx, fn, live) {
       }),
     ])
     clearTimeout(timer)
-    if (live.on) await refresh()
+    if (live.on) await refresh().catch(() => {})
   }
-  void refresh().then(warmed, () => {})
+  const initialRefresh = refresh()
+  initialRefresh.catch(() => {})
+  void initialRefresh.then(warmed, () => {})
+  initialized = true
+  } finally {
+    if (!initialized) await cleanup().catch(() => {})
+  }
 }
 
 export async function setup(ctx, mod = v1) {
@@ -626,8 +659,15 @@ export async function setup(ctx, mod = v1) {
       console.error(`${pkg.name}: ${e?.message ?? e}`)
     }
   }
-  return () => {
+  return async () => {
     live.on = false
+    await Promise.allSettled((live.refresh ?? []).map((refresh) => refresh()))
+    const cleanup = []
+    for (const dispose of live.disposes ?? []) {
+      try { cleanup.push(dispose()) } catch (error) { cleanup.push(Promise.reject(error)) }
+    }
+    try { cleanup.push(mod._internal?.resetProxyAgents?.()) } catch (error) { cleanup.push(Promise.reject(error)) }
+    await Promise.allSettled(cleanup.map((value) => Promise.resolve(value)))
   }
 }
 
