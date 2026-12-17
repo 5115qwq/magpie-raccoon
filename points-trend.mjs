@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname } from "node:path"
+import { readFileSync } from "node:fs"
+import { flushJsonFileWrites, updateJsonFile } from "./json-file.mjs"
 
 const DAY = 86_400_000
 const round = (value) => Math.round(value * 10_000) / 10_000
@@ -95,21 +95,18 @@ export function appendBalancePoint(history, account, amount, now = Date.now()) {
 }
 
 export function recordBalancePoint(file, account, amount, now = Date.now()) {
-  try {
-    let history = {}
-    try {
-      const parsed = JSON.parse(readFileSync(file, "utf8"))
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) history = parsed
-    } catch {}
-    const next = appendBalancePoint(history, account, amount, now)
-    mkdirSync(dirname(file), { recursive: true })
-    const temporary = `${file}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify(next))
-    renameSync(temporary, file)
-    return true
-  } catch {
-    return false
-  }
+  return queueBalancePoint(file, account, amount, now).then(() => true, () => false)
+}
+
+export function flushBalancePoints() {
+  return flushJsonFileWrites()
+}
+
+function queueBalancePoint(file, account, amount, now) {
+  return updateJsonFile(file, {}, (stored) => {
+    const history = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}
+    return appendBalancePoint(history, account, amount, now)
+  })
 }
 
 export function fitBalanceReadings(points) {
@@ -222,7 +219,13 @@ export function createBalanceTrendReader(file, { hostFile = "" } = {}) {
           if (!key.toLowerCase().startsWith("raccoon|") || !Array.isArray(rows)) continue
           const canonical = Object.keys(merged).find((existing) => existing.toLowerCase() === key.toLowerCase()) ?? key
           const existing = Array.isArray(merged[canonical]) ? merged[canonical] : []
-          const unique = new Map([...existing, ...rows].map((point) => [`${pointTime(point?.at)}:${Number(point?.amount)}`, point]))
+          const unique = new Map()
+          for (const point of [...existing, ...rows]) {
+            const at = pointTime(point?.at)
+            const amount = Number(point?.amount)
+            if (!Number.isFinite(at) || !Number.isFinite(amount)) continue
+            unique.set(String(at), { at, amount })
+          }
           merged[canonical] = [...unique.values()].sort((left, right) => pointTime(left?.at) - pointTime(right?.at))
         }
       }
