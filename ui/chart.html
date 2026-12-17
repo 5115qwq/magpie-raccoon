@@ -3,38 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>商汤小浣熊 · 积分趋势</title>
-  <style>
-    :root { color-scheme: dark; --bg:#17181c; --fg:#ececf1; --muted:#92939e; --line:#303139; --accent:#8b8cf9; }
-    :root[data-theme="light"] { color-scheme:light; --bg:#fff; --fg:#24242a; --muted:#71717b; --line:#dedee5; --accent:#625ee4; }
-    * { box-sizing:border-box; }
-    body { margin:0; padding:16px 20px; background:var(--bg); color:var(--fg); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
-    body.compact { padding:12px 14px; }
-    .head { display:flex; align-items:baseline; gap:12px; margin-bottom:6px; }
-    .label { color:var(--muted); }
-    .balance { margin-left:auto; font-size:22px; font-weight:650; font-variant-numeric:tabular-nums; }
-    .subhead { display:flex; align-items:center; gap:12px; min-height:24px; color:var(--muted); }
-    .forecast { margin-left:auto; text-align:right; }
-    .recent { margin:8px 0 12px; padding:8px 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
-    .recent-row { display:grid; grid-template-columns:80px minmax(210px,auto) 1fr; align-items:baseline; gap:10px; padding:3px 0; }
-    .recent-row strong { font-weight:550; }
-    .recent-detail,.recent-note,.muted { color:var(--muted); }
-    .recent-detail { text-align:right; font-size:11px; }
-    .recent-note { margin-top:5px; font-size:11px; }
-    select { max-width:190px; padding:3px 6px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:6px; }
-    svg { display:block; width:100%; height:96px; margin:8px 0 2px; overflow:visible; }
-    .grid { stroke:var(--line); stroke-width:.6; vector-effect:non-scaling-stroke; }
-    .actual { fill:none; stroke:var(--accent); stroke-width:1.6; vector-effect:non-scaling-stroke; }
-    .fit { stroke:var(--accent); stroke-width:1; stroke-dasharray:4 3; opacity:.65; vector-effect:non-scaling-stroke; }
-    .now { stroke:var(--muted); stroke-width:.7; stroke-dasharray:2 3; vector-effect:non-scaling-stroke; }
-    .axis,.legend { display:flex; justify-content:space-between; gap:12px; color:var(--muted); font-size:11px; }
-    .legend { justify-content:flex-start; flex-wrap:wrap; margin-top:7px; }
-    .dot { display:inline-block; width:6px; height:6px; margin-right:5px; border-radius:50%; background:var(--accent); }
-    .empty { padding:28px 0; text-align:center; color:var(--muted); }
-    .error { color:#e78591; white-space:pre-wrap; }
-    @media (max-width:480px) { .forecast { font-size:11px; } .balance { font-size:19px; } .recent-row { grid-template-columns:72px 1fr; } .recent-detail { grid-column:1 / -1; text-align:left; } }
-  </style>
+  <title>商汤小浣熊 · 积分趋势</title>
+  <link rel="stylesheet" href="chart.css">
   <script src="chart.js" defer></script>
 </head>
-<body><main id="app"><div class="empty">正在读取积分历史…</div></main></body>
+<body><div id="trend-wrap"><main id="app"><div class="empty">正在读取积分历史…</div></main></div></body>
 </html>
