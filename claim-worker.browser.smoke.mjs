@@ -4,7 +4,7 @@ import { createServer, request as httpRequest } from "node:http"
 import net from "node:net"
 import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
-import { accountProxy } from "./account-proxy.mjs"
+import { accountProxy, resetProxyAgents } from "./account-proxy.mjs"
 import { claimDailyPoints, defaultBrowserChannel } from "./claim-worker.mjs"
 import { fakeCaptchaSdk } from "./claim-worker.fixture.mjs"
 const directory = dirname(fileURLToPath(import.meta.url))
@@ -27,6 +27,7 @@ function readBody(request) {
 
 function socksFixture(proxy, targetPort, proxyRequests) {
   const sockets = new Set()
+  const upstreams = new Set()
   const expected = Buffer.from(`${proxy.username}:${proxy.password}`)
   const server = net.createServer((socket) => {
     sockets.add(socket)
@@ -62,6 +63,8 @@ function socksFixture(proxy, targetPort, proxyRequests) {
             socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
             socket.pipe(upstream).pipe(socket)
           })
+          upstreams.add(upstream)
+          upstream.once("close", () => upstreams.delete(upstream))
           upstream.on("error", () => socket.destroy())
         })
       })
@@ -71,6 +74,7 @@ function socksFixture(proxy, targetPort, proxyRequests) {
     server,
     close() {
       for (const socket of sockets) socket.destroy()
+      for (const socket of upstreams) socket.destroy()
       return new Promise((resolve) => server.close(resolve))
     },
   }
@@ -156,6 +160,7 @@ async function runScenario(name, scenario) {
     proxy.server = `socks5://127.0.0.1:${proxyServer.server.address().port}`
     proxy.url = new URL(proxy.url)
     proxy.url.port = String(proxyServer.server.address().port)
+    proxy.url.protocol = "socks5:"
     proxy.url = proxy.url.href
     claimOrigin = origin
   } else if (scenario.proxy) {
@@ -262,6 +267,7 @@ async function runScenario(name, scenario) {
     server.closeAllConnections()
     await new Promise((resolveClose) => server.close(resolveClose))
     if (proxyServer) await proxyServer.close()
+    await resetProxyAgents()
     delete globalThis.__raccoonClaimFixtureSdk
     delete globalThis.__raccoonClaimFixtureCookieFailures
     delete globalThis.__raccoonClaimFixtureBrowser
@@ -434,6 +440,32 @@ const scenarios = {
   },
   "slider-hidden-requires-explicit-reinit": {
     sdk: { mode: "slider-hidden-manual-reinit" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-hidden-without-instance-callback": {
+    sdk: { mode: "slider-hidden-no-instance" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-server-rejection-refresh": {
+    sdk: { mode: "slider-server-refresh" },
     claim({ number }) {
       return { payload: number === 1 ? captchaRejected : claimed }
     },
