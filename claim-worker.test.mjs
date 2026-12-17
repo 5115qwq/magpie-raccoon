@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
+import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, responseJson, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
 
 test("the headless claim browser keeps the installed browser's normal user agent", () => {
   expect(claimUserAgent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
@@ -29,6 +29,12 @@ test("the claim browser receives the account proxy without embedding credentials
   expect(options.proxy.server).not.toContain("{{SECRET_37k6knib}}")
   expect(options.proxy.server).not.toContain("fixture-password")
   expect(claimBrowserLaunchOptions({ headless: true }).proxy).toBeUndefined()
+})
+
+test("response reading has a real bound even when the body never arrives", async () => {
+  await expect(responseJson({ text: () => new Promise(() => {}) }, { timeoutMs: 5 }))
+    .rejects.toMatchObject({ code: "CLAIM_RESPONSE_TIMEOUT" })
+  await expect(responseJson({ text: async () => '{"code":0}' })).resolves.toEqual({ code: 0 })
 })
 
 function queuePage() {
