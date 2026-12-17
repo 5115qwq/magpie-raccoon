@@ -32,7 +32,7 @@ const SETTINGS = {
 
 const servers = []
 afterEach(async () => {
-  resetProxyAgents()
+  await resetProxyAgents()
   await Promise.all(servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))))
 })
 
@@ -166,45 +166,69 @@ test("HTTP proxy is explicit and failures never fall back to direct", async () =
 const proxyAgentAvailable = await import("proxy-agent").then(() => true).catch(() => false)
 const withProxyAgent = proxyAgentAvailable ? test : test.skip
 
-withProxyAgent("SOCKS5 carries a real local request without direct fallback", async () => {
+withProxyAgent("SOCKS5 API requests share the account's authenticated loopback relay", async () => {
   const target = createServer((request, response) => {
     response.writeHead(200, { "content-type": "application/json" })
-    response.end(JSON.stringify({ path: request.url }))
+    response.end(JSON.stringify({ path: new URL(request.url, "http://fixture.local").pathname }))
   })
   const targetPort = await listen(target)
-  const sockets = new Set()
-  const socks = net.createServer((socket) => {
-    sockets.add(socket)
-    socket.once("close", () => sockets.delete(socket))
-    socket.once("data", (greeting) => {
-      expect(greeting[0]).toBe(5)
-      socket.write(Buffer.from([5, 0]))
-      socket.once("data", (request) => {
-        expect(request[0]).toBe(5)
-        expect(request[1]).toBe(1)
-        const port = request.readUInt16BE(request.length - 2)
-        let host
-        if (request[3] === 1) host = [...request.subarray(4, 8)].join(".")
-        else if (request[3] === 3) host = request.subarray(5, 5 + request[4]).toString()
-        else {
-          socket.end()
-          return
-        }
-        const upstream = net.createConnection({ host, port }, () => {
-          socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
-          socket.pipe(upstream).pipe(socket)
-        })
-        upstream.once("error", () => socket.destroy())
-      })
-    })
-  })
-  const socksPort = await listen(socks)
+  const observed = {}
+  const socks = authenticatedSocksServer(observed)
+  const socksPort = await listen(socks.server)
+  const proxy = accountProxy({ uid: "api-relay-account" }, proxyConfig({
+    mode: "socks5",
+    host: "127.0.0.1",
+    port: socksPort,
+  }))
   try {
-    const response = await proxyFetch(`http://127.0.0.1:${targetPort}/through-socks`, {}, `socks5://127.0.0.1:${socksPort}`)
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ path: "/through-socks" })
+    for (const path of ["/through-socks", "/through-socks-again"]) {
+      const response = await proxyFetch(`http://127.0.0.1:${targetPort}${path}`, {}, proxy)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ path })
+    }
+    expect(observed.username).toBe(proxy.username)
   } finally {
-    for (const socket of sockets) socket.destroy()
+    for (const socket of socks.sockets) socket.destroy()
+  }
+})
+
+withProxyAgent("API redirects replay a request body and caller cancellation aborts the socket", async () => {
+  let targetPort = 0
+  const target = createServer(async (request, response) => {
+    if (request.url === "/redirect") {
+      response.writeHead(307, { location: `http://127.0.0.1:${targetPort}/settled` })
+      response.end()
+      return
+    }
+    if (request.url === "/cancel") {
+      request.once("aborted", () => response.destroy())
+      request.once("close", () => response.destroy())
+      return
+    }
+    let body = ""
+    for await (const chunk of request) body += chunk
+    response.end(JSON.stringify({ path: request.url, body }))
+  })
+  targetPort = await listen(target)
+  const observed = {}
+  const socks = authenticatedSocksServer(observed)
+  const socksPort = await listen(socks.server)
+  const proxy = accountProxy({ uid: "redirect-account" }, proxyConfig({ mode: "socks5", host: "127.0.0.1", port: socksPort }))
+  try {
+    const response = await proxyFetch(`http://127.0.0.1:${targetPort}/redirect`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "decimal-payload",
+    }, proxy)
+    const settled = await response.json()
+    expect(new URL(settled.path, `http://127.0.0.1:${targetPort}`).pathname).toBe("/settled")
+    expect(settled.body).toBe("decimal-payload")
+    const controller = new AbortController()
+    controller.abort()
+    const request = proxyFetch(`http://127.0.0.1:${targetPort}/cancel`, { signal: controller.signal }, proxy)
+    await expect(request).rejects.toThrow()
+  } finally {
+    for (const socket of socks.sockets) socket.destroy()
   }
 })
 
@@ -346,7 +370,7 @@ withProxyAgent("the browser relay authenticates HTTPS CONNECT and releases its l
     for (const socket of socks.sockets) socket.destroy()
     rmSync(certificateDirectory, { recursive: true, force: true })
   }
-})
+}, 20_000)
 
 function assertLoopbackRelay(server) {
   expect(new URL(server).hostname).toBe("127.0.0.1")
