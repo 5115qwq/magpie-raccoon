@@ -5,7 +5,10 @@ node_modules/
 *.tgz
 .DS_Store
 .task-tmp/
+.task-tmp-*
 test-results/
 playwright-report/
 raccoon-onboarding.json
 raccoon-top-balance.json
+raccoon-points-history.json
+raccoon-daily-stats.json
