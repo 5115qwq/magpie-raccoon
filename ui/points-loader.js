@@ -104,17 +104,6 @@
     renderProxy();
     if (!globalThis.magpie?.options) showSaveStatus("当前宿主为只读预览，不能保存设置");
 
-    const params = new URLSearchParams(location.search);
-    const port = params.get("port") || options?.port || "34783";
-    const service = globalThis.magpie?.service || `http://127.0.0.1:${port}/`;
-    const target = new URL(service, location.href);
-    target.pathname = target.pathname.replace(/\/?$/, "/");
-    target.search = "";
-    if (params.get("account")) target.searchParams.set("account", params.get("account"));
-    const trend = byId("trend");
-    trend.src = target.href;
-    byId("trend-wrap").hidden = false;
-    status.hidden = true;
   } catch (error) {
     status.hidden = false;
     status.className = "error";
