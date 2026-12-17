@@ -124,8 +124,17 @@ export function summarizePointConsumption(items, { now = Date.now(), complete = 
 }
 
 export function creditWindow(name, amount, limit, extra = {}) {
+  const labels = {
+    Credits: "积分余额",
+    "Daily pool": "每日积分池",
+    "Monthly credits": "月度积分",
+    "Reward credits": "奖励积分",
+    "Top-up credits": "充值积分",
+    "Enterprise top-up credits": "企业充值积分",
+    "Points spent": "已消耗积分",
+  }
   return {
-    name,
+    name: labels[name] || name,
     used: limit > 0 ? (100 * amount) / limit : 0,
     display: `${formatPoints(amount)} / ${formatPoints(limit)}`,
     amount,
@@ -136,8 +145,17 @@ export function creditWindow(name, amount, limit, extra = {}) {
 }
 
 export function balanceWindow(name, balance, extra = {}) {
+  const labels = {
+    Credits: "积分余额",
+    "Daily pool": "每日积分池",
+    "Monthly credits": "月度积分",
+    "Reward credits": "奖励积分",
+    "Top-up credits": "充值积分",
+    "Enterprise top-up credits": "企业充值积分",
+    "Points spent": "已消耗积分",
+  }
   return {
-    name,
+    name: labels[name] || name,
     balance,
     display: `${formatPoints(balance)} credits`,
     unit: "credits",
@@ -183,6 +201,6 @@ export function pointsSpentWindow(summary) {
       aside: true,
       partial: summary.complete !== true,
     }),
-    display: `${formatPoints(summary.amount)} credits${summary.complete === true ? "" : " · fetched range"}`,
+    display: `${formatPoints(summary.amount)} 积分${summary.complete === true ? "" : " · 已读取范围"}`,
   }
 }
