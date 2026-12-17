@@ -1,7 +1,7 @@
 {
   "name": "magpie-raccoon",
   "version": "0.1.4",
-  "description": "商汤小浣熊（Raccoon）Magpie 插件：支持浏览器登录、桌面客户端登录态复用、令牌续期、动态模型与思考档位、OpenAI 兼容流式聊天、积分账单回填、额度套餐与趋势图、每日积分自动与手动领取（含验证码二次挑战与隐藏滑块恢复）、双端首登奖励、按账号独立 Cliproxy 出口（含认证 SOCKS5 签到浏览器中继）、WAF 双域容错，并提供请求节流、账号熔断、瞬态与网络重试、超时保护、SSE 空闲与总时长看门狗、业务信封归一和请求体无损去重。",
+  "description": "商汤小浣熊（Raccoon）Magpie 插件：支持浏览器与桌面登录、令牌续期、动态模型与思考档位、OpenAI 兼容流式聊天、单次请求真实积分回填、30 天积分看板与每日真实账单/签到统计、每日积分自动或手动领取（含验证码二次挑战、隐藏滑块恢复与有头手动签到）、双端首登奖励、按账号独立 Cliproxy 出口（含认证 SOCKS5 本机中继）、原子化状态持久化、WAF 双域容错，以及请求节流、熔断、重试、超时、SSE 看门狗、业务信封归一和请求体无损去重。",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -28,7 +28,12 @@
     "opencode2.mjs",
     "README.md",
     "resilience.mjs",
-    "src/body-slim.mjs"
+    "src/body-slim.mjs",
+    "daily-stats.mjs",
+    "json-file.mjs",
+    "points-dashboard.mjs",
+    "ui/chart.css",
+    "ui/raccoon.svg"
   ],
   "keywords": [
     "opencode",
@@ -56,7 +61,8 @@
       "service": {
         "port": 34783,
         "option": "port"
-      }
+      },
+      "icon": "ui/raccoon.svg"
     },
     "panels": [
       {
