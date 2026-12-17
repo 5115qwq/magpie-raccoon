@@ -30,6 +30,8 @@
     app.replaceChildren();
     const points = Array.isArray(trend?.points) ? trend.points : [];
     const last = points.at(-1);
+    const checkin = trend?.checkin;
+    if (checkin) { const summary = node("div", "row checkin-summary"); summary.append(node("span", "", "今日签到"), node("strong", "", `${number(checkin.claimed)} / ${number(checkin.total)} 已到账`)); app.append(summary); }
     const head = node("div", "row"); head.append(node("span", "", "积分余额趋势"), node("strong", "", last ? `${number(last.amount)} 积分` : "等待余额历史")); app.append(head);
     appendRecent(trend?.recent);
     if (points.length < 2) { app.append(node("p", "muted", "至少两次余额读取后显示曲线")); return; }
