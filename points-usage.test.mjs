@@ -63,10 +63,10 @@ test("marks a truncated bill read as a fetched range, never lifetime consumption
   ], { now: Date.parse("2026-12-14T12:00:00+08:00"), complete: false })
   expect(summary.complete).toBe(false)
   expect(pointsSpentWindow(summary)).toMatchObject({
-    name: "Points spent",
+    name: "已消耗积分",
     amount: 1,
     limit: 1,
-    display: "1 credits · fetched range",
+    display: "1 积分 · 已读取范围",
     unit: "credits",
     aside: true,
     partial: true,
@@ -115,8 +115,8 @@ test("a truncated bill read marks only the time windows it cannot cover", () => 
 test("component balances stay aside and only appear when pools can be split", () => {
   expect(componentPoolWindows({ reward_points: 500 })).toEqual([])
   expect(componentPoolWindows({ daily_points: 100, reward_points: 500.5, topup_points: 20 })).toEqual([
-    { name: "Reward credits", balance: 500.5, display: "500.5 credits", unit: "credits", aside: true },
-    { name: "Top-up credits", balance: 20, display: "20 credits", unit: "credits", aside: true },
+    { name: "奖励积分", balance: 500.5, display: "500.5 credits", unit: "credits", aside: true },
+    { name: "充值积分", balance: 20, display: "20 credits", unit: "credits", aside: true },
   ])
 })
 
