@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { aggregateBalanceHistory, appendBalancePoint, balanceTrend, createBalanceTrendReader, recentBalanceUsage, recordBalancePoint, summarizeBalanceUsage } from "./points-trend.mjs"
+import { aggregateBalanceHistory, appendBalancePoint, balanceTrend, createBalanceTrendReader, flushBalancePoints, recentBalanceUsage, recordBalancePoint, summarizeBalanceUsage } from "./points-trend.mjs"
 
 const DAY = 86_400_000
 const at = (now, days) => new Date(now + days * DAY).toISOString()
@@ -144,6 +144,20 @@ test("trend reader merges the host's existing balance history", () => {
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+test("merging host and local history replaces a point instead of inventing a dip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-overlap-"))
+  try {
+    const file = join(dir, "raccoon-points-history.json")
+    const hostFile = join(dir, "balance-history.json")
+    const now = Math.floor(Date.now() / 300_000) * 300_000
+    writeFileSync(file, JSON.stringify({ "raccoon|account": [{ at: at(now, -2), amount: 100 }, { at: new Date(now).toISOString(), amount: 90 }] }))
+    writeFileSync(hostFile, JSON.stringify({ "raccoon|account": [{ at: at(now, -2), amount: 100 }, { at: new Date(now).toISOString(), amount: 95 }] }))
+    const result = createBalanceTrendReader(file, { hostFile })({ now })
+    expect(result.points).toEqual([{ at: now - 2 * DAY, amount: 100 }, { at: now, amount: 90 }])
+    expect(result.recent.day.spent).toBe(10)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test("trend reader keeps a valid host history when the plugin history is missing or damaged", () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-independent-"))
   try {
@@ -188,19 +202,36 @@ test("trend reader exposes only local balance points, not credentials", () => {
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test("a windowed account keeps its own decimal balance history", () => {
+test("a windowed account keeps its own decimal balance history", async () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-write-"))
   try {
     const file = join(dir, "raccoon-points-history.json")
     const now = Math.floor(Date.now() / 300_000) * 300_000
-    expect(recordBalancePoint(file, "account-a", 100.25, now)).toBe(true)
-    expect(recordBalancePoint(file, "account-a", 99.75, now + 60_000)).toBe(true)
-    expect(recordBalancePoint(file, "account-a", 90.5, now + 10 * 60_000)).toBe(true)
-    expect(recordBalancePoint(file, "account-b", 50, now + 10 * 60_000)).toBe(true)
+    expect(await recordBalancePoint(file, "account-a", 100.25, now)).toBe(true)
+    expect(await recordBalancePoint(file, "account-a", 99.75, now + 60_000)).toBe(true)
+    expect(await recordBalancePoint(file, "account-a", 90.5, now + 10 * 60_000)).toBe(true)
+    expect(await recordBalancePoint(file, "account-b", 50, now + 10 * 60_000)).toBe(true)
     const history = JSON.parse(readFileSync(file, "utf8"))
     expect(history["raccoon|account-a"].map((point) => point.amount)).toEqual([99.75, 90.5])
     expect(aggregateBalanceHistory(history, { now: now + 10 * 60_000 }).points.at(-1).amount).toBe(140.5)
     expect(appendBalancePoint(history, "", 1)).toBe(history)
     expect(appendBalancePoint(history, "account-a", "not-a-number")).toBe(history)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { await flushBalancePoints(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("concurrent history samples preserve every account without fake spending", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-concurrent-"))
+  try {
+    const file = join(dir, "raccoon-points-history.json")
+    const now = Math.floor(Date.now() / 300_000) * 300_000
+    await Promise.all(Array.from({ length: 40 }, (_, index) => recordBalancePoint(file, `account-${index}`, 1000, now)))
+    await flushBalancePoints()
+    const history = JSON.parse(readFileSync(file, "utf8"))
+    expect(Object.keys(history)).toHaveLength(40)
+    await Promise.all(Array.from({ length: 40 }, (_, index) => recordBalancePoint(file, `account-${index}`, 999, now + 60_000)))
+    const latest = JSON.parse(readFileSync(file, "utf8"))
+    const aggregate = aggregateBalanceHistory(latest, { now: now + 60_000 })
+    expect(aggregate.points).toEqual([{ at: now + 60_000, amount: 39_960 }])
+    expect(aggregate.recent.day.spent).toBe(0)
+  } finally { await flushBalancePoints(); rmSync(dir, { recursive: true, force: true }) }
 })
