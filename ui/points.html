@@ -3,30 +3,35 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>商汤小浣熊 · 积分与出口 IP</title>
+  <title>商汤小浣熊面板</title>
   <style>
-    :root { color-scheme:dark; --proxy-line:var(--magpie-border,#303139); --proxy-muted:var(--magpie-muted,#92939e); --proxy-error:#e78591; --proxy-ok:#66c596; }
+    :root { color-scheme:dark; --proxy-line:var(--magpie-border,#262b3a); --proxy-muted:var(--magpie-muted,#8b93a7); --proxy-error:#fb7185; --proxy-ok:#4ade80; --proxy-pane:var(--magpie-pane,#161922); --proxy-fg:var(--magpie-fg,#eef1f8); --proxy-accent:var(--magpie-accent,#8b8cf9); }
     :root[data-theme="light"] { color-scheme:light; }
     * { box-sizing:border-box; }
-    body { margin:0; padding:20px; color:var(--magpie-fg,#ececf1); background:var(--magpie-bg,#17181c); font:13px/1.5 var(--magpie-font,system-ui,sans-serif); }
-    details { margin:0 auto 16px; max-width:1040px; border:1px solid var(--proxy-line); border-radius:10px; background:var(--magpie-pane,#202127); }
-    summary { padding:12px 14px; cursor:pointer; font-weight:600; user-select:none; }
-    .summary-state { margin-left:8px; color:var(--proxy-muted); font-size:12px; font-weight:400; }
-    .settings { padding:0 14px 14px; border-top:1px solid var(--proxy-line); }
-    .description { margin:12px 0; color:var(--proxy-muted); }
-    .grid { display:grid; grid-template-columns:repeat(4,minmax(130px,1fr)); gap:10px 12px; }
-    label { display:flex; min-width:0; flex-direction:column; gap:4px; color:var(--proxy-muted); }
-    input,select,button { min-height:34px; padding:6px 9px; border:1px solid var(--proxy-line); border-radius:6px; color:var(--magpie-fg,#ececf1); background:var(--magpie-bg,#17181c); font:inherit; }
+    body { margin:0; padding:24px; color:var(--proxy-fg); background:radial-gradient(1100px 480px at 12% -12%, rgba(124,108,255,.16), transparent 60%), var(--magpie-bg,#0d0f15); font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+    details { margin:0 auto 18px; max-width:1240px; border:1px solid var(--proxy-line); border-radius:16px; background:var(--proxy-pane); overflow:hidden; }
+    summary { display:flex; align-items:center; gap:8px; padding:13px 18px; cursor:pointer; font-weight:600; font-size:13px; user-select:none; list-style:none; }
+    summary::-webkit-details-marker { display:none; }
+    summary::before { content:"▸"; color:var(--proxy-muted); transition:transform .15s; }
+    details[open] summary::before { transform:rotate(90deg); }
+    .summary-state { color:var(--proxy-muted); font-size:12px; font-weight:400; }
+    .settings { padding:4px 18px 18px; border-top:1px solid var(--proxy-line); }
+    .description { margin:14px 0; color:var(--proxy-muted); font-size:12.5px; }
+    .grid { display:grid; grid-template-columns:repeat(4,minmax(130px,1fr)); gap:12px 14px; }
+    label { display:flex; min-width:0; flex-direction:column; gap:5px; color:var(--proxy-muted); font-size:12px; }
+    input,select,button { min-height:36px; padding:7px 10px; border:1px solid var(--proxy-line); border-radius:9px; color:var(--proxy-fg); background:var(--magpie-bg,#0d0f15); font:inherit; }
+    input:focus,select:focus { outline:none; border-color:var(--proxy-accent); }
     input:disabled,select:disabled { opacity:.55; }
     .wide { grid-column:span 2; }
-    .actions { display:flex; align-items:center; gap:10px; margin-top:12px; }
-    button { width:auto; cursor:pointer; background:var(--magpie-accent,#625ee4); border-color:transparent; color:white; }
+    .actions { display:flex; align-items:center; gap:12px; margin-top:14px; }
+    button { width:auto; cursor:pointer; background:linear-gradient(135deg,#7c6cff,#5b8def); border-color:transparent; color:#fff; font-weight:600; }
+    button:hover { filter:brightness(1.08); }
     button:disabled { cursor:wait; opacity:.65; }
-    #save-status { color:var(--proxy-muted); }
+    #save-status { color:var(--proxy-muted); font-size:12.5px; }
     #save-status.error { color:var(--proxy-error); }
     #save-status.ok { color:var(--proxy-ok); }
     #trend-wrap { max-width:1240px; min-height:900px; margin:0 auto; }
-    #status { max-width:1040px; margin:12px auto; color:var(--proxy-muted); }
+    #status { max-width:1240px; margin:12px auto; color:var(--proxy-muted); }
     #status.error { color:var(--proxy-error); white-space:pre-wrap; }
     @media (max-width:760px) { body { padding:12px; } .grid { grid-template-columns:repeat(2,minmax(120px,1fr)); } }
     @media (max-width:420px) { .grid { grid-template-columns:1fr; } .wide { grid-column:auto; } }
@@ -35,47 +40,8 @@
   <script src="_magpie/bridge.js"></script>
   <script src="trend.js" defer></script>
   <script src="chart.js" defer></script>
-  <script src="points-loader.js" defer></script>
 </head>
 <body>
-  <details id="proxy-settings">
-    <summary>出口 IP / Cliproxy <span id="proxy-summary" class="summary-state">每个账号独立粘性会话</span></summary>
-    <form id="proxy-form" class="settings">
-      <p class="description">按账号稳定身份生成独立 sid；模型请求、额度查询和签到浏览器共用同一 Cliproxy 会话。官方规则是在设定时长内保持出口，到期会自动切换；需要长期固定地址时请使用静态 ISP 产品。</p>
-      <div class="grid">
-        <label>模式
-          <select id="proxy-mode">
-            <option value="off">关闭</option>
-            <option value="http">HTTP(S)</option>
-            <option value="socks5">SOCKS5</option>
-          </select>
-        </label>
-        <label class="wide">主机
-          <input id="proxy-host" value="us.cliproxy.io" maxlength="253" autocomplete="off" spellcheck="false">
-        </label>
-        <label>端口
-          <input id="proxy-port" type="number" value="3010" min="1" max="65535" step="1" required>
-        </label>
-        <label class="wide">基础用户名
-          <input id="proxy-username" maxlength="256" autocomplete="off" spellcheck="false">
-        </label>
-        <label>国家 / 地区
-          <input id="proxy-region" value="Rand" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Rand 或 US_DE_SG_BR">
-        </label>
-        <label>粘性分钟（1–120）
-          <input id="proxy-minutes" type="number" value="120" min="1" max="120" step="1" required>
-        </label>
-        <label class="wide">密码
-          <input id="proxy-password" type="password" maxlength="512" autocomplete="new-password">
-        </label>
-      </div>
-      <div class="actions">
-        <button id="proxy-save" type="button">保存出口 IP 设置</button>
-        <span id="save-status" role="status"></span>
-      </div>
-    </form>
-  </details>
-  <p id="status" hidden></p>
   <div id="trend-wrap"><main id="app"><div class="empty">正在读取积分历史…</div></main></div>
 </body>
 </html>
