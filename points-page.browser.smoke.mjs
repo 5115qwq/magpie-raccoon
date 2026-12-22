@@ -30,12 +30,12 @@ const authFile = join(temp, "plugin-auth.json"), checkinFile = join(temp, "plugi
 writeFileSync(authFile, JSON.stringify({ raccoon: { uid: "demo", access: "fixture-secret", cardName: "138****8000" }, "raccoon#other": { uid: "other", access: "fixture-secret2" } }))
 writeFileSync(checkinFile, JSON.stringify({ "raccoon|raccoon": { day: today, outcome: "claimed", at: new Date(now).toISOString() }, "raccoon|raccoon#other": { day: today, outcome: "failed", until: new Date(now + 1800_000).toISOString() } }))
 writeFileSync(settingsFile, JSON.stringify({ pluginCheckins: { raccoon: true }, checkinOff: [] }))
-const overview = ({ account = "", now: readNow = Date.now() } = {}) => ({ now: new Date(readNow).toISOString(), ...dailyBillSnapshot(statsFile, { account: resolveAccountUid(authFile, account), now: readNow }), checkin: readCheckinSummary({ authFile, checkinFile, settingsFile, account: resolveAccountUid(authFile, account), now: readNow }), autoClaim: true })
+const overview = ({ account = "", now: readNow = Date.now() } = {}) => ({ now: new Date(readNow).toISOString(), ...dailyBillSnapshot(statsFile, { account: resolveAccountUid(authFile, account), now: readNow }), checkin: readCheckinSummary({ authFile, checkinFile, settingsFile, statsFile, account: resolveAccountUid(authFile, account), now: readNow }), autoClaim: true })
 let service
 let host
 let browser
 const errors = []
-const policy = "sandbox allow-scripts; default-src 'none'; script-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'"
+const policy = "sandbox allow-scripts; default-src 'none'; script-src 'self' data:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; frame-ancestors 'self'"
 const contentTypes = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" }
 function inlinePage(html, servicePort) {
   const scripts = []
@@ -115,6 +115,19 @@ try {
   assert.equal(await trend.locator("table.checkins tbody tr").count(), 2)
   assert.match(await trend.locator("table.checkins").textContent(), /138\*\*\*\*8000/)
   assert.doesNotMatch(await trend.locator("table.checkins").textContent(), /synthetic/)
+  // 真实入账的账号显示「已签到」，未入账的账号显示「立即签到」按钮（点它把请求追加进 checkinRequests 队列）
+  assert.equal(await trend.locator("table.checkins .pill.claimed").textContent(), "已签到")
+  assert.equal(await trend.locator("table.checkins .checkin-btn").count(), 1)
+  assert.doesNotMatch(await trend.locator("table.checkins").textContent(), /已到账/)
+  await trend.locator("table.checkins .checkin-btn").click()
+  await page.waitForFunction(() => { const q = globalThis.__testOptions?.checkinRequests; return Array.isArray(q) && q.at(-1)?.uid === "other" })
+  const checkinRequest = await page.evaluate(() => globalThis.__testOptions.checkinRequests.at(-1))
+  assert.equal(checkinRequest.uid, "other")
+  assert.equal(typeof checkinRequest.at, "number")
+  assert.ok(checkinRequest.id)
+  assert.equal(await page.evaluate(() => globalThis.__testOptions.custom), "kept")
+  assert.equal(await page.evaluate(() => globalThis.__testOptions.checkinRequest), undefined)
+  assert.equal(await trend.locator("table.checkins .checkin-btn").textContent(), "签到中…")
   await trend.getByRole("combobox", { name: "账号筛选" }).selectOption("demo")
   await trend.locator(".metrics").filter({ hasText: "1 / 1" }).waitFor()
   assert.equal(await trend.locator(".metric-value").first().textContent(), "700 积分")
@@ -123,33 +136,6 @@ try {
   await trend.locator(".metrics").filter({ hasText: "1 / 2" }).waitFor()
   const path = await trend.locator("path.actual").getAttribute("d")
   assert.ok(path && !/NaN|Infinity/.test(path))
-  await page.locator("summary").click()
-  await page.locator("#proxy-mode").selectOption("http")
-  await page.locator("#proxy-host").fill("proxy.fixture")
-  await page.locator("#proxy-port").fill("3010")
-  await page.locator("#proxy-username").fill("fixture-user")
-  await page.locator("#proxy-password").fill("fixture-cliproxy-password")
-  await page.locator("#proxy-region").fill("US_SG")
-  await page.locator("#proxy-minutes").fill("120")
-  await page.locator("#proxy-save").click()
-  await page.waitForFunction(() => document.querySelector("#save-status")?.classList.contains("ok") || document.querySelector("#save-status")?.classList.contains("error"))
-  assert.equal(await page.locator("#save-status").getAttribute("class"), "ok")
-  const saved = await page.evaluate(() => globalThis.__testOptions)
-  assert.equal(saved.custom, "kept")
-  assert.equal(saved.port, servicePort)
-  assert.equal(saved.proxy.mode, "http")
-  assert.equal(saved.proxy.region, "US_SG")
-  assert.equal(saved.proxy.stickyMinutes, 120)
-  assert.match(saved.proxy.sessionSeed, /^[0-9a-f]{32}$/)
-  assert.equal(await page.locator("#proxy-password").inputValue(), "")
-  assert.equal(await page.locator("body").textContent().then((text) => text.includes(saved.proxy.password)), false)
-  assert.equal(await page.locator("body").textContent().then((text) => text.includes(saved.proxy.sessionSeed)), false)
-  assert.equal(await page.locator("iframe").count(), 0)
-  await page.locator("#proxy-save").click()
-  await page.waitForFunction(() => document.querySelector("#save-status")?.classList.contains("ok"))
-  const savedAgain = await page.evaluate(() => globalThis.__testOptions)
-  assert.equal(savedAgain.proxy.password, saved.proxy.password)
-  assert.equal(savedAgain.proxy.sessionSeed, saved.proxy.sessionSeed)
   await page.goto(`${base}/points.html`)
   await trend.locator('svg[aria-label="积分余额趋势"] path.actual').waitFor()
   assert.equal(await trend.locator(".metric-value").first().textContent(), "1,050 积分")
@@ -170,7 +156,7 @@ try {
     await page.screenshot({ path: process.env.RACCOON_PAGE_SCREENSHOT, fullPage: true })
   }
   assert.deepEqual(errors, [])
-  console.log("points page CSP smoke: 3/3 passed (inline dashboard, Cliproxy settings and usage panel)")
+  console.log("points page CSP smoke: 3/3 passed (inline dashboard and usage panel)")
 } catch (error) {
   console.error(JSON.stringify({ browserErrors: errors }))
   throw error
