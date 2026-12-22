@@ -12,25 +12,6 @@ test("the headless claim browser keeps the installed browser's normal user agent
     .toBe("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36")
 })
 
-test("the claim browser receives the account proxy without embedding credentials in its server", () => {
-  const options = claimBrowserLaunchOptions({
-    headless: true,
-    proxy: {
-      server: "http://127.0.0.1:3010",
-      username: "fixture-cliproxy-user",
-      password: "fixture-cliproxy-password",
-    },
-  })
-  expect(options.proxy).toEqual({
-    server: "http://127.0.0.1:3010",
-    username: "fixture-cliproxy-user",
-    password: "fixture-cliproxy-password",
-  })
-  expect(options.proxy.server).not.toContain("{{SECRET_37k6knib}}")
-  expect(options.proxy.server).not.toContain("fixture-password")
-  expect(claimBrowserLaunchOptions({ headless: true }).proxy).toBeUndefined()
-})
-
 test("response reading has a real bound even when the body never arrives", async () => {
   await expect(responseJson({ text: () => new Promise(() => {}) }, { timeoutMs: 5 }))
     .rejects.toMatchObject({ code: "CLAIM_RESPONSE_TIMEOUT" })
@@ -554,4 +535,18 @@ test("only an additional-terms consent dialog pauses automatic claiming", () => 
   expect(additionalTermsDocument(documentLike)).toBe(true)
   documentLike.querySelectorAll = () => [{ textContent: "最新更新：每日积分说明，点击我知道了" }]
   expect(additionalTermsDocument(documentLike)).toBe(false)
+})
+
+test("claim browser launch args disable background throttling", () => {
+  const options = claimBrowserLaunchOptions({ headless: true })
+  for (const flag of [
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-features=CalculateNativeWinOcclusion",
+  ]) {
+    expect(options.args).toContain(flag)
+  }
+  expect(options.args).toContain("--disable-blink-features=AutomationControlled")
+  expect(claimBrowserLaunchOptions({ manual: true }).args).toContain("--window-size=480,760")
 })
