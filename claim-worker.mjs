@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { playwrightProxy, proxyFetch, startBrowserProxyRelay } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
@@ -63,7 +62,7 @@ export async function responseJson(response, { timeoutMs = 20_000 } = {}) {
   }
 }
 
-async function settingInfo(access, origin, proxy = null) {
+async function settingInfo(access, origin) {
   const input = `${origin}/api/web/office/v3/setting_info`
   const init = {
     headers: {
@@ -73,9 +72,7 @@ async function settingInfo(access, origin, proxy = null) {
     },
     signal: AbortSignal.timeout(20_000),
   }
-  const response = proxy
-    ? await fetchWithHostFailover(input, init, (url, options) => proxyFetch(url, options, proxy, globalThis.fetch))
-    : await fetchWithHostFailover(input, init)
+  const response = await fetchWithHostFailover(input, init)
   const payload = await responseJson(response)
   if (!response.ok || payload.code !== 0) {
     const error = publicError(payload, `HTTP ${response.status}`, response.status)
@@ -373,6 +370,143 @@ async function dragSlider(page, events) {
   throw new Error("滑块验证重试次数已用尽")
 }
 
+// ── 官网自带「领取积分」按钮 + 官方阿里云验证码组件流程 ────────────────────────
+// 自己注入 AliyunCaptcha.js 自建控件，在风控较严的账号上会被阿里云反复判「验证失败，请刷新」；
+// 直接点官网页面自己的「领取积分」按钮（由页面自己调 prepare + 跑官方组件 + 提交 daily-claim），
+// 我们只负责把滑块拖到最右。官方 UI 不可用时返回 null，交回旧流程。
+
+async function officialSliderRect(page) {
+  return page.evaluate(() => {
+    const s = document.getElementById("aliyunCaptcha-sliding-slider")
+    const w = document.getElementById("aliyunCaptcha-sliding-wrapper")
+    if (!s || !w) return null
+    const sr = s.getBoundingClientRect()
+    const wr = w.getBoundingClientRect()
+    if (sr.width <= 0 || sr.height <= 0 || wr.width <= 0) return null
+    if (getComputedStyle(s).display === "none") return null
+    return { sx: sr.x, sy: sr.y, sw: sr.width, sh: sr.height, wx: wr.x, wy: wr.y, ww: wr.width, wh: wr.height }
+  }).catch(() => null)
+}
+
+async function officialPopupText(page) {
+  return page.evaluate(() => String((document.getElementById("aliyunCaptcha-window-popup") || {}).innerText || "")).catch(() => "")
+}
+
+/** 拖到最右：位移 = 容器宽 − 滑块宽，余弦缓入缓出 + 纵向微抖 + 末端停顿 */
+async function dragOfficialSlider(page, rect) {
+  const sx = rect.sx + rect.sw * (0.5 + Math.random() * 0.08)
+  const sy = rect.sy + rect.sh * (0.5 + Math.random() * 0.08)
+  const total = rect.wx + rect.ww - rect.sw - rect.sx
+  await page.mouse.move(sx, sy)
+  await page.waitForTimeout(140 + Math.floor(Math.random() * 110))
+  await page.mouse.down()
+  await page.waitForTimeout(70 + Math.floor(Math.random() * 50))
+  const steps = 52 + Math.floor(Math.random() * 17)
+  const duration = 900 + Math.floor(Math.random() * 350)
+  for (let i = 1; i <= steps; i += 1) {
+    const u = i / steps
+    const e = 0.5 - 0.5 * Math.cos(Math.PI * u)
+    const x = sx + total * e + (Math.random() * 1.6 - 0.8)
+    const y = sy + Math.sin(u * Math.PI * 3) * 1.1 + (Math.random() * 1.4 - 0.7)
+    await page.mouse.move(x, y)
+    await page.waitForTimeout(Math.max(1, Math.round((duration / steps) * (0.55 + Math.random() * 1.0))))
+  }
+  for (let i = 0; i < 2 + Math.floor(Math.random() * 3); i += 1) {
+    await page.mouse.move(sx + total + (Math.random() * 0.6 - 0.3), sy + (Math.random() * 0.6 - 0.3))
+    await page.waitForTimeout(20 + Math.floor(Math.random() * 30))
+  }
+  await page.waitForTimeout(150 + Math.floor(Math.random() * 130))
+  await page.mouse.up()
+}
+
+export async function runOfficialUiClaim(page, token, { timeoutMs = 45_000, onDiagnostic } = {}) {
+  const debug = typeof process !== "undefined" && process.env?.RACCOON_OFFICIAL_DEBUG ? (...args) => console.error("[official]", ...args) : () => {}
+  const seen = []
+  const onResponse = (response) => {
+    let pathname = ""
+    try {
+      pathname = new URL(response.url()).pathname
+    } catch {
+      return
+    }
+    if (pathname !== CLAIM_PATH && pathname !== `${CLAIM_PATH}/prepare`) return
+    const kind = pathname.endsWith("/prepare") ? "prepare" : "claim"
+    const entry = { kind, status: 0, code: null, payload: null }
+    seen.push(entry)
+    Promise.resolve()
+      .then(() => response.json())
+      .then((payload) => {
+        entry.status = response.status()
+        entry.payload = payload
+        entry.code = Number(payload?.code)
+        debug("response", kind, entry.status, entry.code)
+        reportDiagnostic(onDiagnostic, kind === "prepare" ? "official-prepare" : "claim-response", { manual: false, attempt: 1, status: entry.status, code: entry.code })
+      })
+      .catch(() => {})
+  }
+  page.on("response", onResponse)
+  try {
+    // 等官网页面自己的「领取积分」按钮渲染出来
+    const button = page.getByText("领取积分", { exact: true })
+    let found = false
+    for (let i = 0; i < 40; i += 1) {
+      if ((await button.count().catch(() => 0)) > 0) {
+        found = true
+        break
+      }
+      await page.waitForTimeout(300)
+    }
+    if (!found) return null
+    debug("button found, clicking")
+    await button.first().click({ timeout: 5_000, force: true })
+    try { await page.bringToFront?.() } catch {}
+    const deadline = Date.now() + timeoutMs
+    let drags = 0
+    let refreshUsed = 0
+    let lastDragAt = 0
+    const claims = () => seen.filter((e) => e.kind === "claim" && e.code !== null)
+    const settled = () => claims().some((e) => e.code === 0 || e.code === 1000204 || e.code === 1000205)
+    while (Date.now() < deadline) {
+      await page.waitForTimeout(350)
+      if (settled()) break
+      const rect = await officialSliderRect(page)
+      if (rect) debug("slider rect", JSON.stringify(rect))
+      if (rect && Date.now() - lastDragAt > 2_500 && drags <= 2 + refreshUsed) {
+        await page.waitForTimeout(650)
+        await dragOfficialSlider(page, (await officialSliderRect(page)) || rect)
+        drags += 1
+        lastDragAt = Date.now()
+        debug("dragged", drags)
+        for (let i = 0; i < 18; i += 1) {
+          await page.waitForTimeout(500)
+          if (settled()) break
+          if ((await officialPopupText(page)).includes("验证失败")) break
+        }
+        if (settled()) break
+        if ((await officialPopupText(page)).includes("验证失败") && refreshUsed < 2) {
+          const refresh = page.locator("#aliyunCaptcha-sliding-refresh")
+          if (await refresh.isVisible().catch(() => false)) {
+            await refresh.click({ timeout: 2_000 }).catch(() => {})
+            refreshUsed += 1
+            await page.waitForTimeout(900)
+          }
+        }
+        continue
+      }
+    }
+    const done = claims()
+    if (!done.length) return null
+    const last = done[done.length - 1]
+    if (last.code === 0 || last.code === 1000204) return resultFromClaim(last.payload, last.status)
+    if (last.code === 1000205) return { outcome: "captcha", message: "每日积分领取处理中，请稍后再查看" }
+    throw publicError(last.payload, `HTTP ${last.status}`, last.status)
+  } finally {
+    try {
+      page.off("response", onResponse)
+    } catch {}
+  }
+}
+
 async function importPlaywright(modulePath) {
   const value = String(modulePath || "playwright-core")
   const specifier = isAbsolute(value) ? pathToFileURL(value).href : value
@@ -383,14 +517,19 @@ export function claimUserAgent(userAgent) {
   return String(userAgent || "").replace(/HeadlessChrome\//g, "Chrome/")
 }
 
-export function claimBrowserLaunchOptions({ channel = "", executablePath = "", headless = true, manual = false, proxy = null } = {}) {
+export function claimBrowserLaunchOptions({ channel = "", executablePath = "", headless = true, manual = false } = {}) {
   return {
     ...(channel ? { channel } : {}),
     ...(executablePath ? { executablePath } : {}),
-    ...(proxy ? { proxy: playwrightProxy(proxy) } : {}),
     headless,
     args: [
       "--disable-blink-features=AutomationControlled",
+      // 反节流：后台 / 被遮挡的窗口会把
+      // 定时器与输入事件节流到 ~4s 一笔，滑块拖动会纹丝不动（实测 44 笔 1.47s 成功 vs 43 笔 174s 不动）。
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
+      "--disable-features=CalculateNativeWinOcclusion",
       ...(manual ? ["--window-size=480,760"] : []),
     ],
   }
@@ -848,7 +987,6 @@ export function defaultBrowserChannel(platform = process.platform, env = process
 async function claimDailyPointsOnce({
   access,
   refresh = "",
-  proxy = null,
   headless = process.env.RACCOON_HEADLESS !== "0",
   channel = defaultBrowserChannel(),
   origin = process.env.RACCOON_CLAIM_ORIGIN || process.env.RACCOON_ORIGIN || "https://xiaohuanxiong.com",
@@ -863,7 +1001,7 @@ async function claimDailyPointsOnce({
   const site = String(origin).replace(/\/+$/, "")
   let before
   try {
-    before = await settingInfo(token, site, proxy)
+    before = await settingInfo(token, site)
   } catch (error) {
     if (!error?.waf) throw error
   }
@@ -878,7 +1016,6 @@ async function claimDailyPointsOnce({
   }
 
   const { chromium } = await importPlaywright(playwrightModule)
-  const relay = proxy?.mode === "socks5" ? await startBrowserProxyRelay(proxy) : null
   let browser
   try {
     browser = await chromium.launch(claimBrowserLaunchOptions({
@@ -886,10 +1023,8 @@ async function claimDailyPointsOnce({
       executablePath,
       headless,
       manual,
-      proxy: relay ? { server: relay.server } : proxy,
     }))
   } catch (error) {
-    await relay?.close()
     throw error
   }
   let browserPageReady = false
@@ -929,6 +1064,16 @@ async function claimDailyPointsOnce({
           message: "小浣熊要求先处理附加服务条款；插件不会代为同意。请在网页中自行阅读和处理，然后重新签到。",
         }
       }
+      if (!manual) {
+        // 先走官网自带「领取积分」按钮 + 官方验证码组件（自建控件会被判「验证失败，请刷新」）
+        try {
+          const official = await runOfficialUiClaim(page, token, { onDiagnostic })
+          if (official) return official
+        } catch (error) {
+          reportDiagnostic(onDiagnostic, "official-ui-error", { manual: false, code: error?.code, error })
+          throw error
+        }
+      }
       let prepared = await prepareClaim(page, token)
       if (prepared.outcome === "done") return prepared
       if (manual) return await runManualClaim(page, token, prepared, manualTimeoutMs, onDiagnostic)
@@ -957,11 +1102,7 @@ async function claimDailyPointsOnce({
     }
     throw error
   } finally {
-    try {
-      await browser.close()
-    } finally {
-      await relay?.close()
-    }
+    await browser.close()
   }
 }
 
