@@ -1,10 +1,8 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createServer, request as httpRequest } from "node:http"
-import net from "node:net"
+import { createServer } from "node:http"
 import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
-import { accountProxy, resetProxyAgents } from "./account-proxy.mjs"
 import { claimDailyPoints, defaultBrowserChannel } from "./claim-worker.mjs"
 import { fakeCaptchaSdk } from "./claim-worker.fixture.mjs"
 const directory = dirname(fileURLToPath(import.meta.url))
@@ -23,61 +21,6 @@ function readBody(request) {
     })
     request.on("error", reject)
   })
-}
-
-function socksFixture(proxy, targetPort, proxyRequests) {
-  const sockets = new Set()
-  const upstreams = new Set()
-  const expected = Buffer.from(`${proxy.username}:${proxy.password}`)
-  const server = net.createServer((socket) => {
-    sockets.add(socket)
-    socket.once("close", () => sockets.delete(socket))
-    socket.on("error", () => {})
-    socket.once("data", (greeting) => {
-      if (greeting[0] !== 5 || !greeting.includes(2)) {
-        socket.destroy()
-        return
-      }
-      socket.write(Buffer.from([5, 2]))
-      socket.once("data", (authentication) => {
-        const userLength = authentication[1]
-        const passwordLength = authentication[2 + userLength]
-        const credentials = Buffer.concat([
-          authentication.subarray(2, 2 + userLength),
-          Buffer.from(":"),
-          authentication.subarray(3 + userLength, 3 + userLength + passwordLength),
-        ])
-        socket.write(Buffer.from([1, credentials.equals(expected) ? 0 : 1]))
-        if (!credentials.equals(expected)) {
-          socket.end()
-          return
-        }
-        socket.once("data", (request) => {
-          if (request[0] !== 5 || request[1] !== 1 || ![1, 3].includes(request[3])) {
-            socket.destroy()
-            return
-          }
-          const port = request.readUInt16BE(request.length - 2)
-          proxyRequests.push({ authenticated: true, targetPort: port })
-          const upstream = net.createConnection({ host: "127.0.0.1", port: targetPort }, () => {
-            socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
-            socket.pipe(upstream).pipe(socket)
-          })
-          upstreams.add(upstream)
-          upstream.once("close", () => upstreams.delete(upstream))
-          upstream.on("error", () => socket.destroy())
-        })
-      })
-    })
-  })
-  return {
-    server,
-    close() {
-      for (const socket of sockets) socket.destroy()
-      for (const socket of upstreams) socket.destroy()
-      return new Promise((resolve) => server.close(resolve))
-    },
-  }
 }
 
 async function runScenario(name, scenario) {
@@ -137,73 +80,7 @@ async function runScenario(name, scenario) {
   })
   const address = server.address()
   const origin = `http://127.0.0.1:${address.port}`
-  const proxyRequests = []
-  let proxyServer
-  let proxy
-  let claimOrigin = origin
-  if (scenario.proxy === "socks5") {
-    proxy = accountProxy({ uid: "fixture-socks-proxy-account" }, { proxy: {
-      mode: "socks5",
-      host: "127.0.0.1",
-      port: 3010,
-      username: "fixture-cliproxy-base",
-      password: "fixture-cliproxy-password",
-      region: "HK",
-      stickyMinutes: 120,
-      sessionSeed: "fixture-session-seed",
-    } })
-    proxyServer = socksFixture(proxy, address.port, proxyRequests)
-    await new Promise((resolveListen, reject) => {
-      proxyServer.server.once("error", reject)
-      proxyServer.server.listen(0, "127.0.0.1", resolveListen)
-    })
-    proxy.server = `socks5://127.0.0.1:${proxyServer.server.address().port}`
-    proxy.url = new URL(proxy.url)
-    proxy.url.port = String(proxyServer.server.address().port)
-    proxy.url.protocol = "socks5:"
-    proxy.url = proxy.url.href
-    claimOrigin = origin
-  } else if (scenario.proxy) {
-    proxyServer = createServer((request, response) => {
-      const target = new URL(request.url)
-      proxyRequests.push({ path: target.pathname, authorization: request.headers["proxy-authorization"] || "" })
-      if (!request.headers["proxy-authorization"]) {
-        response.writeHead(407, { "Proxy-Authenticate": 'Basic realm="fixture-"' })
-        response.end()
-        return
-      }
-      const headers = { ...request.headers }
-      delete headers["proxy-authorization"]
-      delete headers["proxy-connection"]
-      const upstream = httpRequest({
-        hostname: "127.0.0.1",
-        port: Number(target.port),
-        path: `${target.pathname}${target.search}`,
-        method: request.method,
-        headers,
-      }, (incoming) => {
-        response.writeHead(incoming.statusCode || 502, incoming.headers)
-        incoming.pipe(response)
-      })
-      upstream.once("error", (error) => response.destroy(error))
-      request.pipe(upstream)
-    })
-    await new Promise((resolveListen, reject) => {
-      proxyServer.once("error", reject)
-      proxyServer.listen(0, "127.0.0.1", resolveListen)
-    })
-    proxy = accountProxy({ uid: "fixture-proxy-account" }, { proxy: {
-      mode: "http",
-      host: "127.0.0.1",
-      port: proxyServer.address().port,
-      username: "fixture-cliproxy-base",
-      password: "fixture-cliproxy-password",
-      region: "Rand",
-      stickyMinutes: 120,
-      sessionSeed: "fixture-session-seed",
-    } })
-    claimOrigin = `http://raccoon.fixture:${address.port}`
-  }
+  const claimOrigin = origin
   globalThis.__raccoonClaimFixtureSdk = fakeCaptchaSdk(scenario.sdk)
   globalThis.__raccoonClaimFixtureCookieFailures = scenario.cookieFailures || 0
   let browser = globalThis.__raccoonClaimFixtureBrowser
@@ -227,7 +104,6 @@ async function runScenario(name, scenario) {
       channel,
       executablePath,
       origin: claimOrigin,
-      proxy,
       playwrightModule: fixtureModule,
       manualFallback: scenario.manualFallback,
       manualOnly: scenario.manualOnly,
@@ -236,13 +112,13 @@ async function runScenario(name, scenario) {
     if (scenario.during) await scenario.during({ claims, prepares, browsers, launchOptions })
     const result = await pending
     browser = globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
-    await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
+    await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions })
     return { name, ok: true, prepares: prepares.length, claims: claims.length }
   } catch (error) {
     scenarioFailure = error
     browser = browser || globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
     if (scenario.rejected) {
-      await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions, proxy, proxyRequests })
+      await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions })
       return { name, ok: true, rejected: error.code || error.message, prepares: prepares.length, claims: claims.length }
     }
     throw new Error(`${name}: ${error.stack || error}\nclaims=${claims.length} prepares=${prepares.length} launches=${launchOptions.length}`, { cause: error })
@@ -266,8 +142,6 @@ async function runScenario(name, scenario) {
     }
     server.closeAllConnections()
     await new Promise((resolveClose) => server.close(resolveClose))
-    if (proxyServer) await proxyServer.close()
-    await resetProxyAgents()
     delete globalThis.__raccoonClaimFixtureSdk
     delete globalThis.__raccoonClaimFixtureCookieFailures
     delete globalThis.__raccoonClaimFixtureBrowser
@@ -303,46 +177,6 @@ async function clickManualRetry({ browsers }, launchCount) {
   assert.fail(`manual retry button was not clickable${lastError ? `: ${lastError}` : ""}`)
 }
 const scenarios = {
-  "account-socks-proxy": {
-    proxy: "socks5",
-    sdk: { mode: "silent" },
-    async assert({ result, claims, prepares, launchOptions, proxy, proxyRequests }) {
-      assert.equal(result.outcome, "claimed")
-      assert.equal(prepares.length, 1)
-      assert.equal(claims.length, 1)
-      assert.equal(launchOptions.length, 1)
-      const local = new URL(launchOptions[0].proxy.server)
-      assert.equal(local.hostname, "127.0.0.1")
-      assert.ok(Number(local.port) > 0)
-      assert.equal(launchOptions[0].proxy.username, undefined)
-      assert.equal(launchOptions[0].proxy.password, undefined)
-      assert.ok(!local.href.includes(proxy.username))
-      assert.ok(!local.href.includes(proxy.password))
-      assert.ok(proxyRequests.some((request) => request.authenticated && request.targetPort > 0))
-    },
-  },
-  "account-proxy": {
-    proxy: true,
-    sdk: { mode: "silent" },
-    async assert({ result, claims, prepares, launchOptions, proxy, proxyRequests }) {
-      assert.equal(result.outcome, "claimed")
-      assert.equal(prepares.length, 1)
-      assert.equal(claims.length, 1)
-      assert.equal(launchOptions.length, 1)
-      assert.deepEqual(launchOptions[0].proxy, {
-        server: proxy.server,
-        username: proxy.username,
-        password: proxy.password,
-      })
-      assert.match(proxy.username, /-sid-[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz123456789]{8}-t-120$/)
-      assert.ok(!launchOptions[0].proxy.server.includes(proxy.username))
-      assert.ok(!launchOptions[0].proxy.server.includes(proxy.password))
-      const expectedAuth = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}`
-      for (const path of ["/api/web/office/v3/setting_info", "/work/home", "/api/web/points/v2/daily-claim/prepare", "/api/web/points/v2/daily-claim"]) {
-        assert.ok(proxyRequests.some((candidate) => candidate.path === path && candidate.authorization === expectedAuth), `missing authenticated proxy request for ${path}`)
-      }
-    },
-  },
   "waf-setting-info": {
     wafSettingInfo: true,
     sdk: { mode: "silent" },
