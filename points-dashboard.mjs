@@ -41,12 +41,26 @@ export function resolveAccountUid(authFile, account = "") {
   return selected
 }
 
-export function readCheckinSummary({ authFile = "", checkinFile = "", settingsFile = "", now = Date.now(), account = "" } = {}) {
+export function readCheckinSummary({ authFile = "", checkinFile = "", settingsFile = "", statsFile = "", now = Date.now(), account = "" } = {}) {
   const auth = parsedFile(authFile, {})
   const checkins = parsedFile(checkinFile, {})
   const settings = parsedFile(settingsFile, {})
+  const stats = parsedFile(statsFile, {})
   const today = beijingDay(now)
   const selected = identity({ uid: account })
+  // 「已签到」只认真实入账：今天（北京时间）该账号的 daily_grant 账单合计 > 0。
+  // plugin-checkin.json 只记录插件报的 outcome，不等于积分到账。
+  const grantedByAccount = new Map()
+  for (const [uid, value] of Object.entries(stats.accounts && typeof stats.accounts === "object" ? stats.accounts : {})) {
+    let sum = 0
+    for (const item of Array.isArray(value?.bills) ? value.bills : []) {
+      if (String(item?.bizType || "") !== "daily_grant") continue
+      const points = Number(item?.points)
+      if (!(points > 0) || beijingDay(item?.at) !== today) continue
+      sum += points
+    }
+    if (sum > 0) grantedByAccount.set(String(uid), sum)
+  }
   const rows = []
   let claimed = 0
   let failed = 0
@@ -62,26 +76,32 @@ export function readCheckinSummary({ authFile = "", checkinFile = "", settingsFi
     const entry = checkins[`raccoon|${key}`] || {}
     const fresh = String(entry.day || "") === today
     const outcome = fresh ? String(entry.outcome || "") : ""
+    const granted = grantedByAccount.get(current) || 0
     let status = "pending"
-    if (["done", "claimed"].includes(outcome)) { claimed += 1; status = "claimed" }
-    else if (outcome === "failed") failed += 1
-    else if (outcome === "inactive") { other += 1; status = "inactive" }
-    else pending += 1
+    if (granted > 0) { claimed += 1; status = "claimed" }
+    else {
+      pending += 1
+      if (outcome === "failed") failed += 1
+      else if (outcome === "inactive") other += 1
+    }
     if (off) disabled += 1
     else enabledAccounts += 1
     const retryAt = timeOf(entry.until)
     rows.push({
       id: current,
+      key,
       name: maskedName(value),
       status,
       current: fresh,
       enabled: !off,
       at: timeOf(entry.at) || null,
       retryAt: fresh && outcome === "failed" && Number.isFinite(retryAt) && retryAt > now ? retryAt : null,
-      credit: Number.isFinite(Number(entry.credit)) ? Number(entry.credit) : null,
+      credit: granted > 0 ? granted : null,
+      outcome,
     })
   }
-  const globalEnabled = settings.pluginCheckins?.raccoon !== false
+  // host 的 PluginCheckinOn：pluginCheckins[id] 未设时回退到厂商开关、否则默认关（不是 !== false 那种默认开）。
+  const globalEnabled = settings.pluginCheckins?.raccoon === true
   return {
     today,
     total: rows.length,
