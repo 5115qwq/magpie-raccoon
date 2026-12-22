@@ -8,12 +8,10 @@
 
 import { createHash, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
-import { AsyncLocalStorage } from "node:async_hooks"
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
 import { claimDailyPoints } from "./claim-worker.mjs"
-import { accountProxy, normalizeProxyConfig, proxyFetch, resetProxyAgents } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 import { OnboardingLedger, claimOnboarding, reconcileOnboardingRewards } from "./onboarding.mjs"
 import { dailyBillSnapshot, readCheckinSummary, resolveAccountUid } from "./points-dashboard.mjs"
@@ -74,20 +72,13 @@ const SITE = "https://www.xiaohuanxiong.com"
 const mainOrigin = () => (process.env.RACCOON_MAIN_SITE_URL || SITE).replace(/\/+$/, "")
 const authBase = () => (process.env.RACCOON_AUTH_API_BASE || `${mainOrigin()}/api/web/auth/v1`).replace(/\/+$/, "")
 const llmBase = () => (process.env.RACCOON_LLM_BASE_URL || `${mainOrigin()}/api/web/llm/v2`).replace(/\/+$/, "")
-const accountProxyScope = new AsyncLocalStorage()
-const proxyEnabled = (options) => normalizeProxyConfig(options).mode !== "off"
-const withAccountProxy = (account, options, run) => accountProxyScope.run(accountProxy(account, options), run)
 const raccoonFetch = (input, init) => {
-  const proxy = accountProxyScope.getStore()
-  const fetchImpl = proxy
-    ? (requestInput, requestInit) => proxyFetch(requestInput, requestInit, proxy, globalThis.fetch)
-    : globalThis.fetch
   try {
     new URL(input)
   } catch {
-    return fetchImpl(input, init)
+    return globalThis.fetch(input, init)
   }
-  return fetchWithHostFailover(input, init, fetchImpl)
+  return fetchWithHostFailover(input, init, globalThis.fetch)
 }
 
 const EARLY_MS = 60 * 1000
@@ -123,20 +114,41 @@ async function normalizeEnvelope(res) {
   if (!/^-?\d+$/.test(code) || ENVELOPE_SUCCESS_CODES.has(code)) return res
   res.body?.cancel().catch(() => {})
   const num = Number(code)
-  const status = num === 200001 || num === 200003 ? 401 : num === RESTRICTED_CODE ? 429 : 400
+  // 业务码表（对齐官方客户端 1.3.3 的 accountState 判定）：
+  //   未授权 → 200001 / 200003 / 200009（最后一个原先漏了，会被误判成 400 参数错）
+  //   服务错误 → 200901…200905（上游自己挂了，**不能**判成登录过期，否则把好号踢下线）
+  //   账号限制 → 200109（这个账号暂停使用）
+  const unauthorized = num === 200001 || num === 200003 || num === 200009
+  const serviceError = num >= 200901 && num <= 200905
+  const status = unauthorized ? 401 : num === RESTRICTED_CODE ? 429 : serviceError ? 502 : 400
   const message = vendorErrorText(payload, `code=${code}`)
   const headers = { "Content-Type": "application/json" }
   if (status === 401) headers["X-Magpie-Sign-In"] = "expired"
+  // 服务错误：保住账号（kept），让宿主换个号重试而不是把这张卡判死
+  if (serviceError) headers["X-Magpie-Sign-In"] = "kept"
   return new Response(
-    JSON.stringify({ error: { message, type: status === 401 ? "authentication_error" : "api_error", code: num } }),
+    JSON.stringify({
+      error: {
+        message,
+        type: status === 401 ? "authentication_error" : serviceError ? "upstream_error" : "api_error",
+        code: num,
+      },
+    }),
     { status, headers },
   )
 }
 
 const desktopPlatform = (plat = process.platform) => (plat === "darwin" ? "desktop-mac" : "desktop-windows")
+/**
+ * 非聊天接口用的桌面端身份头。
+ *
+ * ⚠ 版本号必须和聊天头一致（都在 `v${CLIENT_APP_VERSION}`）：之前这里硬编码成
+ * `v1.0.0`，跟聊天路径的 `v1.3.0` 对不上 —— 同一账号在不同接口上报两个客户端版本，
+ * 是 200109（非官方客户端访问）最容易命中形态之一。
+ */
 const desktopHeaders = () => ({
   "X-Client-Platform": desktopPlatform(),
-  "X-Client-Version": "v1.0.0",
+  "X-Client-Version": `v${CLIENT_APP_VERSION}`,
 })
 
 // ---- the desktop client's chat requests ---------------------------------------
@@ -1402,6 +1414,76 @@ const billCreditTimeoutMs = () => {
   return Number.isFinite(value) && value >= 0 ? Math.min(value, 30_000) : 8_000
 }
 
+// ---- 请求级拒绝 → overflow：让路由组继续问下一个成员 ----------------------
+//
+// 小浣熊对「这次请求本身太大 / 太长」有时只回一句泛化的
+// `Invalid request (type: invalid_request_error)`（gateway 的 413/400），
+// 里面没有任何 magpie `tooLong()` 认得的字样（context length / prompt is too long /
+// range of input length / 上下文超限 …）。magpie 因此按 `fail=other` 收尾：
+// 路由组停在这个成员上，把 400 直接交给 agent，后面还有成员也不再问
+// （实测 routing 日志：qwenwork-intl overflow → workbuddy-ai overflow →
+//  raccoon other → 组就此结束，虽然 order 里还有 tdocs / trae-cn / workbuddy）。
+//
+// 这里在插件侧把「请求体确实很大 + 上游没给具体原因」的 400/413 归一成
+// magpie 认得的 overflow 文案。只有确实发出去很大的 body 才改写（默认 8 MB），
+// 小的 400 一个字都不动 —— 那才是真的参数错。
+const OVERFLOW_HINT_BYTES = (() => {
+  const n = Number(process.env.RACCOON_OVERFLOW_HINT_BYTES)
+  return Number.isFinite(n) && n >= 0 ? n : 8_000_000
+})()
+
+/** magpie tooLongRe 里认得的那几句（子集，够用即可） */
+const OVERFLOW_WORDS =
+  /context[_ ]?length[_ ]?exceeded|prompt is too long|input is too long|context (length|limit|window) (exceeded|is exceeded)|maximum context length|too many (input |prompt )?tokens|range of input length should be|input token limit|上下文.{0,6}(超|过长)|超(过|出).{0,6}上下文/i
+
+/** 上游只说「请求无效 / invalid request / bad request」这类泛化话 */
+const VAGUE_REFUSAL =
+  /^\s*(invalid request|bad request|请求无效|无效请求|请求参数错误|invalid_request_error|bad_request_error)\s*(\(|（|:|：|$)|"type"\s*:\s*"invalid_request_error"/i
+
+function sentBytesOf(bodyText) {
+  if (typeof bodyText !== "string" || !bodyText) return 0
+  try {
+    return typeof Buffer !== "undefined" ? Buffer.byteLength(bodyText, "utf8") : new TextEncoder().encode(bodyText).length
+  } catch {
+    return bodyText.length
+  }
+}
+
+/**
+ * 一个 400/413/422 的响应，是否其实是「请求太长」而被上游说成泛化错误。
+ * 只有 body 真的很大（OVERFLOW_HINT_BYTES）才认，避免把真参数错当成 overflow。
+ */
+async function overflowInsteadOf(res, sentBytes) {
+  if (!res || (res.status !== 400 && res.status !== 413 && res.status !== 422)) return res
+  if (!(sentBytes >= OVERFLOW_HINT_BYTES)) return res
+  const ct = (res.headers.get("content-type") || "").toLowerCase()
+  if (!ct.includes("application/json")) return res
+  let text = ""
+  try {
+    text = await res.text()
+  } catch {
+    return res
+  }
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  if (OVERFLOW_WORDS.test(text)) return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  let said = text.trim()
+  try {
+    const obj = JSON.parse(said)
+    said = String(obj?.error?.message ?? obj?.message ?? obj?.msg ?? said).trim()
+  } catch {}
+  if (!VAGUE_REFUSAL.test(said) && res.status !== 413) return new Response(text, { status: res.status, statusText: res.statusText, headers })
+  const mb = (sentBytes / 1_000_000).toFixed(1)
+  const message = `商汤小浣熊: 本次请求体 ${mb} MB 超出模型可接收长度（context length exceeded）—— 上游原话：${said || `HTTP ${res.status}`}`
+  headers.set("content-type", "application/json; charset=utf-8")
+  return new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } }), {
+    status: 400,
+    statusText: res.statusText,
+    headers,
+  })
+}
+
 function attachBillCredit(res, requestedModel, signInHeader, models, matcher, key, credential, account, wantsStream = false) {
   if (!key || !matcher || billCreditTimeoutMs() <= 0 || !res.ok || !res.body) return rewriteSseModel(res, requestedModel, signInHeader, models, wantsStream)
   let tracked = null
@@ -2177,7 +2259,7 @@ function serializeDailyClaim(run) {
   return pending
 }
 
-async function runDailyClaim(a, runner, { forceSerial = false, manual = false, headedManual = false, proxy = null } = {}) {
+async function runDailyClaim(a, runner, { forceSerial = false, manual = false, headedManual = false } = {}) {
   const key = checkInAccount(a)
   if (claimInFlight.has(key)) return claimInFlight.get(key)
   const run = async () => {
@@ -2187,7 +2269,6 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false, h
       const result = await runner({
         access: a.access,
         refresh: a.refresh || "",
-        ...(proxy ? { proxy } : {}),
         ...((manual || headedManual) ? { manualOnly: true } : {}),
         ...(headedManual ? { manualFallback: false, headless: false, manualTimeoutMs: 10 * 60_000 } : {}),
         ...(runner === claimDailyPoints ? { onDiagnostic: recordClaimDiagnostic } : {}),
@@ -2233,7 +2314,7 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false, h
 //   - bills that can't be read after the call: failed, tried again later.
 // A before-read that fails leaves only claimed from done untold: a grant
 // today then reads done, never claimed.
-async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false, headedManual = false, proxy = null } = {}) {
+async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false, headedManual = false } = {}) {
   const token = a.access
   const today = beijingTodayKey()
   const claimAccount = checkInAccount(a)
@@ -2319,7 +2400,7 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, 
 
   if (!dailyGrantAlreadyToday && (claim === "claimable" || settingInfoWaf) && process.env.RACCOON_AUTO_CLAIM !== "0") {
     try {
-      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner, headedManual, proxy })
+      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner, headedManual })
       if (result?.outcome === "backoff") {
         return dailyClaimFailure(
           result.kind === "circuit"
@@ -2789,9 +2870,21 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
     const uid = resolveAccountUid(authFile(), account)
     return {
       now: new Date(now).toISOString(),
-      checkin: readCheckinSummary({ authFile: authFile(), checkinFile: checkinFile(), settingsFile: settingsFile(), now, account: uid }),
+      checkin: readCheckinSummary({ authFile: authFile(), checkinFile: checkinFile(), settingsFile: settingsFile(), statsFile: dailyStatsFile(), now, account: uid }),
       ...dailyBillSnapshot(dailyStatsFile(), { account: uid, now }),
       autoClaim: process.env.RACCOON_AUTO_CLAIM !== "0",
+    }
+  }
+  // 签到 / 手动领取完成后立刻重写页面快照：宿主是在 hook 返回之后才写 plugin-checkin.json 的，
+  // 所以在稍后的几个时间点各刷一次，避免面板要等到下一次 usage 查询才更新（同步慢）。
+  const refreshPointsSnapshot = () => {
+    if (!magpie) return
+    try { writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory(), overview) } catch {}
+  }
+  const schedulePointsSnapshotRefresh = () => {
+    for (const delay of [250, 1000, 2500, 6000]) {
+      const timer = setTimeout(refreshPointsSnapshot, delay)
+      timer?.unref?.()
     }
   }
   if (magpie) {
@@ -2851,6 +2944,98 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
     return pending
   }
 
+  // ── 「立即签到」按钮（页面 → 插件）：队列 ───────────────────────────────────
+  // 页面受 CSP 限制（connect-src 'none'）无法直接访问本地服务，只能用 magpie.options.set 写插件选项；
+  // magpie 保存带 provider 的插件选项后会重启插件宿主（internal/plugin/page.go SetPageOptions → SetOptions）。
+  // 单槽 options.checkinRequest 会被下一次点击覆盖（连点多个只成功第一个）→ 页面改把每个请求
+  // 追加进 options.checkinRequests 数组；这里启动时按 id 去重、逐条串行处理（已处理 id 落文件，重启不丢）。
+  const checkinRequestFile = () => join(configDir(), "raccoon-checkin-request.json")
+  const handledCheckinIds = () => {
+    try {
+      const j = JSON.parse(readFileSync(checkinRequestFile(), "utf8"))
+      if (Array.isArray(j?.handled)) return new Set(j.handled.map(String))
+      if (j?.id) return new Set([String(j.id)])
+    } catch {}
+    return new Set()
+  }
+  const saveHandledCheckinIds = (ids, last) => {
+    try { writeFileSync(checkinRequestFile(), JSON.stringify({ handled: [...ids].slice(-80), at: Date.now(), uid: String(last?.uid || "").slice(0, 80) })) } catch {}
+  }
+  const handleCheckinRequests = async () => {
+    const list = []
+    if (Array.isArray(options?.checkinRequests)) list.push(...options.checkinRequests)
+    if (options?.checkinRequest && typeof options.checkinRequest === "object") list.push(options.checkinRequest)
+    const handled = handledCheckinIds()
+    const pending = []
+    for (const request of list) {
+      if (!request || typeof request !== "object") continue
+      const id = String(request.id || "").slice(0, 64)
+      const at = Number(request.at || 0)
+      if (!id || !Number.isFinite(at) || Date.now() - at > 120_000 || Date.now() - at < -60_000) continue
+      if (handled.has(id)) continue
+      handled.add(id)
+      pending.push({ id, uid: String(request.uid || "").slice(0, 80) })
+    }
+    if (!pending.length) return
+    let auth = null
+    try { auth = JSON.parse(readFileSync(authFile(), "utf8")) } catch {}
+    for (const request of pending) {
+      const record = Object.entries(auth || {}).find(([key, value]) => (key === "raccoon" || key.startsWith("raccoon#")) && request.uid && (String(value?.uid || "") === request.uid || String(value?.accountId || "") === request.uid))?.[1]
+      if (!record) continue
+      const a = { ...record, type: record.type || "oauth" }
+      const getAuth = async () => record
+      try {
+        await performCheckIn(a, getAuth, saveAuth, claimRunner, {
+          serializeClaimRunner: options?.serializeClaimRunner === true,
+          headedManual: headedManualOn(),
+        })
+      } catch {}
+      saveHandledCheckinIds(handled, request)
+    }
+    schedulePointsSnapshotRefresh()
+  }
+
+  // ── 「自动签到」列按钮（页面 → 插件）────────────────────────────────────────
+  // host 的 PluginCheckinOn：settings.pluginCheckins.raccoon === true 才开启（默认关）。
+  // 点某账号的「未开启」→ pluginCheckins.raccoon=true，并把其他账号写进 settings.checkinOff
+  // （host 的「该账号不参加每日签到」名单，键 raccoon|<auth key>），该账号成为唯一开启的。
+  // 再点「已开启」→ 把它写进 checkinOff 关掉。全都关了就把总开关也关回去。
+  const checkinToggleFile = () => join(configDir(), "raccoon-checkin-toggle.json")
+  const handleCheckinToggle = async () => {
+    const t = options?.checkinToggle
+    if (!t || typeof t !== "object") return
+    const id = String(t.id || "").slice(0, 64)
+    const at = Number(t.at || 0)
+    if (!id || !Number.isFinite(at) || Date.now() - at > 120_000 || Date.now() - at < -60_000) return
+    try { const j = JSON.parse(readFileSync(checkinToggleFile(), "utf8")); if (j?.id === id) return } catch {}
+    try { writeFileSync(checkinToggleFile(), JSON.stringify({ id, at, key: String(t.key || "").slice(0, 80), on: t.on === true })) } catch {}
+    const key = String(t.key || "")
+    let auth = {}
+    try { auth = JSON.parse(readFileSync(authFile(), "utf8")) } catch {}
+    const keys = Object.keys(auth).filter((k) => k === "raccoon" || k.startsWith("raccoon#"))
+    if (!keys.includes(key)) return
+    let s = {}
+    try { s = JSON.parse(readFileSync(settingsFile(), "utf8")) } catch {}
+    if (!s || typeof s !== "object" || Array.isArray(s)) s = {}
+    const off = new Set(Array.isArray(s.checkinOff) ? s.checkinOff.filter((x) => typeof x === "string") : [])
+    const wasOn = s.pluginCheckins?.raccoon === true
+    if (t.on === true) {
+      if (!wasOn) for (const k of keys) off.add(`raccoon|${k}`)
+      s.pluginCheckins = { ...(s.pluginCheckins || {}), raccoon: true }
+      off.delete(`raccoon|${key}`)
+    } else {
+      off.add(`raccoon|${key}`)
+      if (!keys.some((k) => !off.has(`raccoon|${k}`))) s.pluginCheckins = { ...(s.pluginCheckins || {}), raccoon: false }
+    }
+    s.checkinOff = [...off]
+    try { writeFileSync(settingsFile(), JSON.stringify(s, null, 2)) } catch {}
+    schedulePointsSnapshotRefresh()
+  }
+  if (magpie) {
+    const timer = setTimeout(() => { void handleCheckinRequests(); void handleCheckinToggle() }, 600)
+    timer?.unref?.()
+  }
+
   return {
     async close() {
       pointsClose ??= (async () => {
@@ -2885,7 +3070,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth } = {}) {
-        return withAccountProxy(auth, options, async () => {
+        return await (async () => {
         try {
           let token = ""
           if (auth?.type === "oauth" && (auth.access || auth.source === "desktop")) {
@@ -2900,7 +3085,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           // it read last, or takes the account to serve every model
           return fellBack(provider.models)
         }
-        })
+        })()
       },
     },
     auth: {
@@ -2921,7 +3106,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         },
       ],
       async refresh(auth) {
-        return withAccountProxy(auth, options, async () => {
+        return await (async () => {
         if (auth?.type !== "oauth" || !auth.access || !canRefresh(auth)) return undefined
         const { a, didRenew } = await currentAuth(client, auth, true, { host: true })
         // handed to magpie, which saves what this gives (plugins#1909)
@@ -2938,7 +3123,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           ...(a.name ? { name: a.name } : {}),
           ...(phone ? { phone, cardName: phone } : {}),
         }
-        })
+        })()
       },
       async loader(getAuth) {
         const auth = await getAuth()
@@ -2947,8 +3132,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           baseURL: llmBase(),
           apiKey: "raccoon",
           async fetch(input, init = {}) {
-            const proxyAuth = proxyEnabled(options) ? await getAuth() : null
-            return withAccountProxy(proxyAuth, options, async () => {
+            return await (async () => {
             const req = input instanceof Request ? input : null
             let bodyText = init?.body
             if (bodyText === undefined && req) {
@@ -3182,17 +3366,18 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
               else if (tr.transient || res.status >= 500) breakerRecord(accountKey)
 
               res = await clarifyError(res, attempt)
+              res = await overflowInsteadOf(res, sentBytesOf(bodyText))
               break
             }
 
             return attachBillCredit(res, requestedModel, signInState, models, billCredits, creditKey, a, creditAccount, wantsStream)
-            })
+            })()
           },
         }
       },
       async usage(getAuth) {
         const auth = await getAuth()
-        return withAccountProxy(auth, options, async () => {
+        return await (async () => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { error: "not signed in", signIn: "kept" }
         }
@@ -3226,7 +3411,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             signIn: e?.signIn === "expired" ? "expired" : "kept",
           }
         }
-        })
+        })()
       },
       // Explicit manual verification skips automatic sliding and backoff,
       // but remains inside the same account and global browser queues.
@@ -3234,7 +3419,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         if (id !== CLAIM_ACTION.id) throw new Error(`Raccoon's card has no action ${JSON.stringify(String(id))}`)
         if (!manualClaimEnabled()) return { outcome: "failed", message: AUTO_DAILY_CLAIM_RETRY_HINT }
         const auth = await getAuth()
-        return withAccountProxy(auth, options, async () => {
+        return await (async () => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { outcome: "failed", message: "not signed in" }
         }
@@ -3247,8 +3432,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         const result = await runDailyClaim(a, claimRunner || claimDailyPoints, {
           manual: true,
           forceSerial: options?.serializeClaimRunner === true,
-          proxy: accountProxy(a, options),
         })
+        schedulePointsSnapshotRefresh()
         if (result?.outcome === "claimed" || result?.outcome === "done") {
           setClaimWait(usageAccount(a), "")
           return {
@@ -3262,11 +3447,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           return { ...result, url: CLAIM_PAGE, ...CLAIM_OPENED }
         }
         return result
-        })
+        })()
       },
       async checkin(getAuth) {
         const auth = await getAuth()
-        return withAccountProxy(auth, options, async () => {
+        return await (async () => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { outcome: "failed", message: "not signed in" }
         }
@@ -3287,7 +3472,6 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
               return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
                 serializeClaimRunner: options?.serializeClaimRunner === true,
                 headedManual: headedManualOn(),
-                proxy: accountProxy(a, options),
               })
             } catch (e) {
               if (e?.signIn === "expired" && canRefresh(a)) {
@@ -3295,8 +3479,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
                 return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
                   serializeClaimRunner: options?.serializeClaimRunner === true,
                   headedManual: headedManualOn(),
-                  proxy: accountProxy(a, options),
-                })
+                  })
               }
               throw e
             }
@@ -3304,10 +3487,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           .catch((e) => ({ outcome: "failed", message: e?.message ?? String(e) }))
           .finally(() => {
             if (checkInInFlight.get(key) === pending) checkInInFlight.delete(key)
+            schedulePointsSnapshotRefresh()
           })
         checkInInFlight.set(key, pending)
         return pending
-        })
+        })()
       },
       methods: [
         {
@@ -3390,8 +3574,5 @@ export const _internal = {
   claimCircuit,
   checkInAccount,
   sameStableAccount,
-  accountProxy,
-  proxyFetch,
-  resetProxyAgents,
   flushStateWrites: flushJsonFileWrites,
 }
