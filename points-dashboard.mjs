@@ -77,8 +77,9 @@ export function readCheckinSummary({ authFile = "", checkinFile = "", settingsFi
     const fresh = String(entry.day || "") === today
     const outcome = fresh ? String(entry.outcome || "") : ""
     const granted = grantedByAccount.get(current) || 0
+    const recordedClaim = granted <= 0 && fresh && (outcome === "claimed" || outcome === "done")
     let status = "pending"
-    if (granted > 0) { claimed += 1; status = "claimed" }
+    if (granted > 0 || recordedClaim) { claimed += 1; status = "claimed" }
     else {
       pending += 1
       if (outcome === "failed") failed += 1
@@ -96,7 +97,7 @@ export function readCheckinSummary({ authFile = "", checkinFile = "", settingsFi
       enabled: !off,
       at: timeOf(entry.at) || null,
       retryAt: fresh && outcome === "failed" && Number.isFinite(retryAt) && retryAt > now ? retryAt : null,
-      credit: granted > 0 ? granted : null,
+      credit: granted > 0 ? granted : (outcome === "claimed" && Number(entry.credit) > 0 ? Number(entry.credit) : null),
       outcome,
     })
   }
