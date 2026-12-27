@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { homedir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
@@ -398,11 +400,11 @@ async function dragOfficialSlider(page, rect) {
   const sy = rect.sy + rect.sh * (0.5 + Math.random() * 0.08)
   const total = rect.wx + rect.ww - rect.sw - rect.sx
   await page.mouse.move(sx, sy)
-  await page.waitForTimeout(140 + Math.floor(Math.random() * 110))
+  await page.waitForTimeout(90 + Math.floor(Math.random() * 80))
   await page.mouse.down()
-  await page.waitForTimeout(70 + Math.floor(Math.random() * 50))
-  const steps = 52 + Math.floor(Math.random() * 17)
-  const duration = 900 + Math.floor(Math.random() * 350)
+  await page.waitForTimeout(50 + Math.floor(Math.random() * 40))
+  const steps = 34 + Math.floor(Math.random() * 10)
+  const duration = 620 + Math.floor(Math.random() * 260)
   for (let i = 1; i <= steps; i += 1) {
     const u = i / steps
     const e = 0.5 - 0.5 * Math.cos(Math.PI * u)
@@ -595,6 +597,7 @@ async function prepareClaim(page, access) {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
           "X-Raccoon-Language": "zh",
+          "x-client-platform": "web",
         },
         body: "{}",
         signal: AbortSignal.timeout(20_000),
@@ -677,6 +680,7 @@ async function initializeCaptcha(page, access, claimToken) {
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
               "X-Raccoon-Language": "zh",
+              "x-client-platform": "web",
             },
             body: JSON.stringify({ claim_token: preparedToken, captcha_param: param }),
             signal: AbortSignal.timeout(20_000),
@@ -984,6 +988,91 @@ export function defaultBrowserChannel(platform = process.platform, env = process
   return chromeCandidates.some((p) => existsSync(p)) ? "chrome" : "msedge"
 }
 
+async function acceptAgreementPage(page, { onDiagnostic, manual = false } = {}) {
+  if (!/\/agreement/.test(page.url())) return false
+  const cb = page.locator("#agreement-consent")
+  if (await cb.count().catch(() => 0)) await cb.click({ force: true, timeout: 5000 }).catch(() => {})
+  await page.waitForTimeout(900)
+  let submit = page.locator('button[type="submit"]').first()
+  if (!(await submit.count().catch(() => 0))) submit = page.getByRole("button", { name: "\u767b\u5f55" }).first()
+  if (await submit.count().catch(() => 0)) await submit.click({ force: true, timeout: 5000 }).catch(() => {})
+  await page.waitForFunction(() => !/\/agreement/.test(location.pathname), null, { timeout: 20000 }).catch(() => {})
+  await page.waitForLoadState("load").catch(() => {})
+  await page.waitForTimeout(4000)
+  reportDiagnostic(onDiagnostic, "agreement-accepted", { manual })
+  return true
+}
+
+const CDP_PORT = Number(process.env.RACCOON_CDP_PORT || 9333)
+function cdpProfileDir() {
+  if (process.env.RACCOON_CDP_PROFILE) return process.env.RACCOON_CDP_PROFILE
+  const home = process.env.USERPROFILE || homedir()
+  return join(home, "AppData", "Local", "ChromeForTesting", "profile")
+}
+function cdpExecutable(channel, executablePath) {
+  if (executablePath && existsSync(executablePath)) return executablePath
+  const home = process.env.USERPROFILE || homedir()
+  const chrome = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    join(home, "AppData", "Local", "Google", "Chrome", "Application", "chrome.exe"),
+    join(home, "AppData", "Local", "ChromeForTesting", "chrome-win64", "chrome.exe"),
+  ].find((x) => existsSync(x))
+  if (chrome) return chrome
+  const edge = [
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  ].find((x) => existsSync(x))
+  return edge || "msedge.exe"
+}
+async function cdpAlive(base) {
+  try {
+    const r = await fetch(base + "/json/version", { signal: AbortSignal.timeout(1500) })
+    return r.ok
+  } catch { return false }
+}
+async function openRealBrowser(chromium, { channel = "", executablePath = "" } = {}) {
+  const base = "http://127.0.0.1:" + CDP_PORT
+  if (!(await cdpAlive(base))) {
+    const exe = cdpExecutable(channel, executablePath)
+    const child = spawn(exe, [
+      "--remote-debugging-port=" + CDP_PORT,
+      "--user-data-dir=" + cdpProfileDir(),
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--window-size=1280,900",
+      "--disable-blink-features=AutomationControlled",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
+      "--disable-background-timer-throttling",
+      "--disable-features=CalculateNativeWinOcclusion,msEdgeFirstRunExperience",
+      "about:blank",
+    ], { detached: true, stdio: "ignore" })
+    child.unref()
+    let ok = false
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 500))
+      if (await cdpAlive(base)) { ok = true; break }
+    }
+    if (!ok) throw new Error("real browser CDP did not come up on " + base)
+  }
+  const browser = await chromium.connectOverCDP(base)
+  const context = browser.contexts()[0]
+  if (!context) throw new Error("CDP browser has no default context")
+  return { browser, context }
+}
+async function closeRealBrowser(browser) {
+  if (!browser) return
+  try {
+    const session = await browser.newBrowserCDPSession()
+    await session.send("Browser.close").catch(() => {})
+  } catch {}
+  await Promise.race([
+    browser.close().catch(() => {}),
+    new Promise((r) => setTimeout(r, 1500)),
+  ])
+}
+
 async function claimDailyPointsOnce({
   access,
   refresh = "",
@@ -1017,13 +1106,11 @@ async function claimDailyPointsOnce({
 
   const { chromium } = await importPlaywright(playwrightModule)
   let browser
+  let cdpContext = null
   try {
-    browser = await chromium.launch(claimBrowserLaunchOptions({
-      channel,
-      executablePath,
-      headless,
-      manual,
-    }))
+    const opened = await openRealBrowser(chromium, { channel, executablePath })
+    browser = opened.browser
+    cdpContext = opened.context
   } catch (error) {
     throw error
   }
@@ -1033,16 +1120,33 @@ async function claimDailyPointsOnce({
     const browserUserAgent = await probe.evaluate(() => navigator.userAgent)
     await probe.close()
     const userAgent = claimUserAgent(browserUserAgent)
-    const context = await browser.newContext({
+    const context = cdpContext || await browser.newContext({
       locale: "zh-CN",
       timezoneId: "Asia/Shanghai",
       viewport: manual ? { width: 420, height: 640 } : { width: 1280, height: 720 },
       ...(userAgent ? { userAgent } : {}),
     })
+    if (cdpContext) await context.clearCookies().catch(() => {})
     const cookies = [
       {
         name: "raccoon_token",
         value: token,
+        domain: ".xiaohuanxiong.com",
+        path: "/",
+        secure: true,
+        sameSite: "Lax",
+      },
+      {
+        name: "xhx_token",
+        value: token,
+        domain: ".xiaohuanxiong.com",
+        path: "/",
+        secure: true,
+        sameSite: "Lax",
+      },
+      {
+        name: "office_identity",
+        value: "personal",
         domain: ".xiaohuanxiong.com",
         path: "/",
         secure: true,
@@ -1056,6 +1160,7 @@ async function claimDailyPointsOnce({
     browserPageReady = true
     try {
       await page.goto(`${site}/work/home`, { waitUntil: "domcontentloaded", timeout: 45_000 })
+      await acceptAgreementPage(page, { onDiagnostic, manual })
       await dismissBlockingNotices(page)
       if (await needsManualTerms(page)) {
         return {
@@ -1102,7 +1207,7 @@ async function claimDailyPointsOnce({
     }
     throw error
   } finally {
-    await browser.close()
+    await closeRealBrowser(browser)
   }
 }
 

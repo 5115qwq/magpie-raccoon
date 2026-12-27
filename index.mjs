@@ -1825,7 +1825,8 @@ async function queryUsage(token, account = "", capture = null) {
   const spendingComplete = spending ? !spending.full : spendingRows.length ? !bills?.full : true
   const consumption = summarizePointConsumption(spendingRows, { complete: spendingComplete })
   if (capture) {
-    capture.items = spending ? spendingRows : (bills?.items ?? []).filter((item) => String(item?.biz_type ?? "") === "daily_grant")
+    const dailyGrantRows = (bills?.items ?? []).filter((item) => String(item?.biz_type ?? "") === "daily_grant")
+    capture.items = spending ? [...spendingRows, ...dailyGrantRows] : dailyGrantRows
     capture.complete = Boolean(spending && !spending.full)
   }
 
